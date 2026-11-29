@@ -151,6 +151,7 @@ async def show_deposit_invoice(target_message: types.Message, state: FSMContext,
     async with AsyncSessionLocal() as session:
         card_number = await get_setting(session, "BANK_CARD", "6063731268895845")
         bank_name = await get_setting(session, "BANK_NAME", "مهر ایران")
+        card_holder = await get_setting(session, "CARD_HOLDER", "زکریا رشیدی")
 
     await state.update_data(deposit_amount=amount)
     await state.set_state(WalletStates.awaiting_deposit_receipt)
@@ -160,7 +161,8 @@ async def show_deposit_invoice(target_message: types.Message, state: FSMContext,
         f"💰 مبلغ قابل پرداخت (تومان):\n<code>{amount}</code>\n"
         f"<i>(معادل {amount:,} تومان)</i>\n\n"
         f"💳 شماره کارت بانکی:\n<code>{card_number}</code>\n"
-        f"🏦 بانک: <b>{bank_name}</b>\n\n"
+        f"🏦 بانک: <b>{bank_name}</b>\n"
+        f"👤 به نام: <b>{card_holder}</b>\n\n"
         f"👆 <i>(برای کپی کردن روی مبلغ یا شماره کارت لمس کنید)</i>\n\n"
         f"📸 پس از واریز، <b>تصویر فیش بانکی</b> را همینجا ارسال نمایید:"
     )

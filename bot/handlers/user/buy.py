@@ -474,7 +474,7 @@ async def pay_card(callback: types.CallbackQuery, state: FSMContext) -> None:
     async with AsyncSessionLocal() as session:
         card_number = await get_setting(session, "BANK_CARD", "6063731268895845")
         bank_name = await get_setting(session, "BANK_NAME", "مهر ایران")
-        card_holder = await get_setting(session, "CARD_HOLDER", "علی زکریا رشیدی")
+        card_holder = await get_setting(session, "CARD_HOLDER", "زکریا رشیدی")
 
         db_plan_id = await get_or_create_db_plan(session, plan_meta)
 

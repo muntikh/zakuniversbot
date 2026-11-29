@@ -60,12 +60,14 @@ async def admin_dashboard(update: types.Message | types.CallbackQuery, state: Op
         maint = await get_setting(session, "MAINTENANCE_MODE", "false")
         card = await get_setting(session, "BANK_CARD", "6063731268895845")
         bank = await get_setting(session, "BANK_NAME", "مهر ایران")
+        card_holder = await get_setting(session, "CARD_HOLDER", "زکریا رشیدی")
 
     maint_fa = "🔴 فعال (ربات بسته)" if maint == "true" else "🟢 غیرفعال (ربات باز)"
 
     text = (
         "👑 <b>پنل مدیریت اختصاصی Zak Univers</b>\n\n"
         f"💳 شماره کارت فعال: <code>{card}</code> ({bank})\n"
+        f"👤 دارنده حساب: <b>{card_holder}</b>\n"
         f"🛠 حالت تعمیرات: <b>{maint_fa}</b>\n\n"
         "یک بخش را جهت مدیریت انتخاب کنید:"
     )
@@ -226,18 +228,32 @@ async def process_bank_name(message: types.Message, state: FSMContext) -> None:
         return
 
     bank = message.text.strip()
+    await state.update_data(new_bank=bank)
+    await state.set_state(AdminCardStates.waiting_card_holder)
+    await message.answer("👤 اکنون نام دارنده حساب را وارد فرمایید (مثال: زکریا رشیدی):")
+
+
+@router.message(AdminCardStates.waiting_card_holder, F.text)
+async def process_card_holder(message: types.Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        return
+
+    card_holder = message.text.strip()
     data = await state.get_data()
     card = data.get("new_card")
+    bank = data.get("new_bank")
 
     async with AsyncSessionLocal() as session:
         await set_setting(session, "BANK_CARD", card)
         await set_setting(session, "BANK_NAME", bank)
+        await set_setting(session, "CARD_HOLDER", card_holder)
 
     await state.clear()
     await message.answer(
-        f"✅ <b>شماره کارت با موفقیت بروزرسانی گردید!</b>\n\n"
+        f"✅ <b>مشخصات بانکی با موفقیت بروزرسانی گردید!</b>\n\n"
         f"💳 شماره کارت: <code>{card}</code>\n"
-        f"🏦 بانک: <b>{bank}</b>",
+        f"🏦 بانک: <b>{bank}</b>\n"
+        f"👤 به نام: <b>{card_holder}</b>",
         parse_mode="HTML",
     )
 

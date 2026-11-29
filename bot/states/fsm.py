@@ -63,3 +63,4 @@ class AdminUserSearchStates(StatesGroup):
 class AdminCardStates(StatesGroup):
     waiting_card_number = State()
     waiting_bank_name = State()
+    waiting_card_holder = State()

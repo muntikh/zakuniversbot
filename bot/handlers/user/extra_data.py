@@ -284,6 +284,7 @@ async def pay_extra_card(callback: types.CallbackQuery, state: FSMContext) -> No
     async with AsyncSessionLocal() as session:
         card_number = await get_setting(session, "BANK_CARD", "6063731268895845")
         bank_name = await get_setting(session, "BANK_NAME", "مهر ایران")
+        card_holder = await get_setting(session, "CARD_HOLDER", "زکریا رشیدی")
 
     await state.set_state(ExtraDataStates.awaiting_receipt)
 
@@ -294,7 +295,8 @@ async def pay_extra_card(callback: types.CallbackQuery, state: FSMContext) -> No
         f"💰 مبلغ قابل پرداخت (تومان):\n<code>{price}</code>\n"
         f"<i>(معادل {price:,} تومان)</i>\n\n"
         f"🏦 بانک: <b>{bank_name}</b>\n"
-        f"💳 شماره کارت بانکی:\n<code>{card_number}</code>\n\n"
+        f"💳 شماره کارت بانکی:\n<code>{card_number}</code>\n"
+        f"👤 به نام: <b>{card_holder}</b>\n\n"
         f"👆 <i>(برای کپی کردن کافیست روی مبلغ یا شماره کارت لمس کنید)</i>\n\n"
         f"لطفاً پس از واریز، <b>تصویر فیش پرداخت</b> را همینجا ارسال فرمایید:",
         parse_mode="HTML",
