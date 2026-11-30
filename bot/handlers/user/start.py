@@ -29,11 +29,12 @@ async def cmd_start(message: types.Message, state: FSMContext) -> None:
     user_id = message.from_user.id
     is_admin = is_admin_user(user_id)
 
-    # Handle referral
+    # Handle referral & deep-linking
     referral_code = None
     args = message.text.split(maxsplit=1)
-    if len(args) > 1 and args[1].startswith("ref_"):
-        referral_code = args[1].replace("ref_", "").strip()
+    deep_arg = args[1].strip() if len(args) > 1 else ""
+    if deep_arg.startswith("ref_"):
+        referral_code = deep_arg.replace("ref_", "").strip()
 
     async with AsyncSessionLocal() as session:
         # Check if user already exists
@@ -113,6 +114,25 @@ async def cmd_start(message: types.Message, state: FSMContext) -> None:
             parse_mode="HTML",
             reply_markup=main_menu_inline_kb(is_admin=is_admin, user_id=user_id),
         )
+
+        # Handle deep-linking actions (e.g. from broadcast buttons)
+        if deep_arg:
+            clean_arg = deep_arg.lower()
+            if clean_arg in ("buy", "shop", "order", "new"):
+                from bot.handlers.user.buy import buy_start
+                await buy_start(message, state)
+            elif clean_arg in ("services", "my_services", "configs", "myservices"):
+                from bot.handlers.user.services import list_services
+                await list_services(message)
+            elif clean_arg in ("guide", "help", "tutorial", "learn"):
+                from bot.handlers.user.guide import show_guide
+                await show_guide(message)
+            elif clean_arg in ("wallet", "account", "balance"):
+                from bot.handlers.user.account import show_account
+                await show_account(message, state)
+            elif clean_arg in ("support", "ticket"):
+                from bot.handlers.user.support import start_support
+                await start_support(message, state)
     except TelegramForbiddenError:
         logger.info(f"User {user_id} blocked the bot on /start")
         try:

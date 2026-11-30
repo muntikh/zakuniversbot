@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import random
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -11,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.db.crud import get_subscription, get_user_subscriptions
 from bot.db.database import AsyncSessionLocal
-from bot.db.models import Subscription
+from bot.db.models import Order, OrderStatus, PaymentMethod, Subscription
 from bot.keyboards.user_kb import after_delivery_kb
 from bot.services.pasarguard import panel
 from bot.services.qr import make_qr_bytes
@@ -37,105 +39,157 @@ def parse_expire_ts(val: Any) -> Optional[datetime]:
 
 async def reconcile_user_services(session: AsyncSession, user_id: int) -> list[Subscription]:
     """
-    Heavy Two-Way Synchronization & Anti-Loss Engine:
-    1. Forward Check: If admin deleted user in panel -> marks status='deleted' in DB.
-    2. Reverse Check: If user exists in panel but missing from local DB -> auto-restores into DB.
-    3. Live Update: Keeps usage, limit, and expire in sync.
+    High-Performance Two-Way Synchronization & Anti-Loss Engine:
+    1. Fetches local subscriptions from DB.
+    2. Updates live stats (traffic, limits, expiration) via fast parallel calls.
+    3. If local DB has no active subscriptions, safely checks panel for orphaned users.
     """
-    # 1. Fetch local subscriptions
     local_subs = await get_user_subscriptions(session, user_id)
     active_subs: list[Subscription] = []
     known_usernames: set[str] = set()
 
-    for sub in local_subs:
+    async def _refresh_sub(sub: Subscription) -> Optional[Subscription]:
         if sub.status == "deleted":
-            continue
-
+            return None
         try:
-            user_data = await panel.get_user(sub.marzban_username, force_fresh=True)
+            # 2.5s timeout to ensure UI stays super snappy
+            user_data = await asyncio.wait_for(panel.get_user(sub.marzban_username), timeout=2.5)
             if not user_data or user_data.get("status") == "deleted":
                 sub.status = "deleted"
-                await session.commit()
-                continue
-
-            # Update live stats in DB
+                return None
             sub.used_traffic_bytes = user_data.get("used_traffic", sub.used_traffic_bytes)
             sub.data_limit_bytes = user_data.get("data_limit", sub.data_limit_bytes)
             sub.status = user_data.get("status", sub.status)
             if user_data.get("subscription_url"):
                 sub.subscription_url = user_data["subscription_url"]
-            await session.commit()
-
-            active_subs.append(sub)
-            known_usernames.add(sub.marzban_username.lower())
+            return sub
         except Exception as exc:
-            # If 404 from panel -> user was deleted manually from panel by admin
             err_str = str(exc)
             if "404" in err_str:
-                logger.info(f"User {sub.marzban_username} deleted from panel. Removing from bot account.")
                 sub.status = "deleted"
-                await session.commit()
-            else:
-                # Temporary network error — keep service safe in DB
-                active_subs.append(sub)
-                known_usernames.add(sub.marzban_username.lower())
+                return None
+            return sub
 
-    # 2. Reverse Recovery: Check panel for any orphaned users belonging to this user_id
-    try:
-        panel_users = await panel.get_all_users()
-        uid_str = str(user_id)
-        for pu in panel_users:
-            uname = pu.get("username", "")
-            note = pu.get("note", "")
-            # Check if this panel account belongs to user_id
-            belongs = (
-                str(pu.get("telegram_id", "")) == uid_str
-                or f"user:{uid_str}" in note
-                or f"_{uid_str}_" in uname
-                or f"_{uid_str}" in uname
-                or f"zak_{uid_str}" in uname
-            )
-            if belongs and uname.lower() not in known_usernames:
-                # Restore missing subscription into local DB
-                logger.info(f"Reverse recovery: Restoring panel user {uname} for Telegram ID {user_id}")
-                expire_ts = parse_expire_ts(pu.get("expire"))
-                sub_url = pu.get("subscription_url", "")
-                if not sub_url:
-                    try:
-                        full_u = await panel.get_user(uname)
-                        sub_url = full_u.get("subscription_url", "")
-                    except Exception:
-                        pass
-                new_sub = Subscription(
-                    user_id=user_id,
-                    order_id="RESTORED",
-                    marzban_username=uname,
-                    subscription_url=sub_url,
-                    expire_timestamp=expire_ts,
-                    data_limit_bytes=pu.get("data_limit", 0),
-                    used_traffic_bytes=pu.get("used_traffic", 0),
-                    status=pu.get("status", "active"),
+    if local_subs:
+        results = await asyncio.gather(*[_refresh_sub(s) for s in local_subs], return_exceptions=True)
+        for r in results:
+            if isinstance(r, Subscription) and r is not None and r.status != "deleted":
+                active_subs.append(r)
+                known_usernames.add(r.marzban_username.lower())
+        try:
+            await session.commit()
+        except Exception:
+            await session.rollback()
+
+    # 2. Reverse Recovery: ONLY run if user has no active subs in local DB
+    if not active_subs:
+        try:
+            panel_users = await asyncio.wait_for(panel.get_all_users(), timeout=3.5)
+            uid_str = str(user_id)
+            for pu in panel_users:
+                uname = pu.get("username", "")
+                note = pu.get("note", "")
+                belongs = (
+                    str(pu.get("telegram_id", "")) == uid_str
+                    or f"user:{uid_str}" in note
+                    or f"_{uid_str}_" in uname
+                    or f"_{uid_str}" in uname
+                    or f"zak_{uid_str}" in uname
                 )
-                session.add(new_sub)
-                await session.commit()
-                await session.refresh(new_sub)
-                active_subs.append(new_sub)
-                known_usernames.add(uname.lower())
-    except Exception as exc:
-        logger.warning(f"Error during reverse recovery: {exc}")
+                if belongs and uname.lower() not in known_usernames:
+                    logger.info(f"Reverse recovery: Restoring panel user {uname} for Telegram ID {user_id}")
+                    expire_ts = parse_expire_ts(pu.get("expire"))
+                    sub_url = pu.get("subscription_url", "")
+                    if not sub_url:
+                        try:
+                            full_u = await panel.get_user(uname)
+                            sub_url = full_u.get("subscription_url", "")
+                        except Exception:
+                            pass
+
+                    actual_order_id = None
+                    if "order:" in note:
+                        try:
+                            actual_order_id = note.split("order:")[1].split("|")[0].strip()
+                        except Exception:
+                            pass
+                    if not actual_order_id:
+                        actual_order_id = f"RES-{random.randint(10000, 99999)}"
+
+                    # Guarantee order exists to avoid foreign key failure
+                    existing_order = await session.get(Order, actual_order_id)
+                    if not existing_order:
+                        fallback_order = Order(
+                            id=actual_order_id,
+                            user_id=user_id,
+                            plan_id=1,
+                            amount_toman=0,
+                            status=OrderStatus.DELIVERED,
+                            payment_method=PaymentMethod.WALLET,
+                        )
+                        session.add(fallback_order)
+                        await session.commit()
+
+                    new_sub = Subscription(
+                        user_id=user_id,
+                        order_id=actual_order_id,
+                        marzban_username=uname,
+                        subscription_url=sub_url,
+                        expire_timestamp=expire_ts,
+                        data_limit_bytes=pu.get("data_limit", 0),
+                        used_traffic_bytes=pu.get("used_traffic", 0),
+                        status=pu.get("status", "active"),
+                    )
+                    session.add(new_sub)
+                    await session.commit()
+                    await session.refresh(new_sub)
+                    active_subs.append(new_sub)
+                    known_usernames.add(uname.lower())
+        except Exception as exc:
+            logger.warning(f"Error during reverse recovery: {exc}")
+            try:
+                await session.rollback()
+            except Exception:
+                pass
 
     return active_subs
 
 
-@router.message(F.text.in_({"📱 سرویس های من", "📱 سرویس‌های من", "سرویس های من", "سرویس‌های من", "سرویس ها", "سرویس‌ها", "🐍 سرویس ها", "سرویس من"}))
+SERVICES_TRIGGERS = {
+    "📱 سرویس های من", "📱 سرویس‌های من", "سرویس های من", "سرویس‌های من",
+    "سرویس ها", "سرویس‌ها", "🐍 سرویس ها", "سرویس من", "سرویسهام", "سرویس هایمن",
+    "/services", "/myservices", "اشتراک های من", "اشتراک‌های من", "کانفیگ های من", "کانفیگ‌های من",
+}
+
+
+def is_services_msg(message: types.Message) -> bool:
+    if not message.text:
+        return False
+    t = message.text.strip()
+    if t in SERVICES_TRIGGERS:
+        return True
+    clean = t.replace("\u200c", "").replace(" ", "").replace("📱", "").replace("🐍", "").replace("🔑", "")
+    return any(k in clean for k in ("سرویسهایمن", "سرویسمن", "سرویسها", "اشتراکهایمن", "کانفیگهایمن"))
+
+
+@router.message(is_services_msg)
 @router.callback_query(F.data == "services:list")
 async def list_services(update: types.Message | types.CallbackQuery) -> None:
     user_id = update.from_user.id
     if isinstance(update, types.CallbackQuery):
-        await update.answer("در حال همگام‌سازی لحظه‌ای با سرور...")
+        try:
+            await update.answer("در حال دریافت اطلاعات سرویس‌ها...")
+        except Exception:
+            pass
 
-    async with AsyncSessionLocal() as session:
-        subs = await reconcile_user_services(session, user_id)
+    try:
+        async with AsyncSessionLocal() as session:
+            subs = await reconcile_user_services(session, user_id)
+    except Exception as exc:
+        logger.warning(f"Failed to reconcile services for {user_id}: {exc}")
+        async with AsyncSessionLocal() as session:
+            subs = await get_user_subscriptions(session, user_id)
+            subs = [s for s in subs if s.status != "deleted"]
 
     if not subs:
         text = (
@@ -150,7 +204,10 @@ async def list_services(update: types.Message | types.CallbackQuery) -> None:
             ]
         )
         if isinstance(update, types.CallbackQuery):
-            await update.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+            try:
+                await update.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+            except Exception:
+                await update.message.answer(text, parse_mode="HTML", reply_markup=markup)
         else:
             await update.answer(text, parse_mode="HTML", reply_markup=markup)
         return
@@ -174,7 +231,10 @@ async def list_services(update: types.Message | types.CallbackQuery) -> None:
     markup = types.InlineKeyboardMarkup(inline_keyboard=buttons)
 
     if isinstance(update, types.CallbackQuery):
-        await update.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        try:
+            await update.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            await update.message.answer(text, parse_mode="HTML", reply_markup=markup)
     else:
         await update.answer(text, parse_mode="HTML", reply_markup=markup)
 
@@ -264,7 +324,10 @@ async def view_service(callback: types.CallbackQuery) -> None:
     rows.append([types.InlineKeyboardButton(text="🔙 بازگشت به لیست سرویس‌ها", callback_data="services:list")])
 
     markup = types.InlineKeyboardMarkup(inline_keyboard=rows)
-    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith("svc_qr:"))

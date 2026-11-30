@@ -5,7 +5,24 @@ from aiogram import F, Router, types
 router = Router(name="guide")
 
 
-@router.message(F.text.in_({"💡 آموزش استفاده", "آموزش استفاده", "🔗 راهنمای اتصال", "راهنمای اتصال", "آموزش", "راهنما"}))
+GUIDE_TRIGGERS = {
+    "💡 آموزش استفاده", "آموزش استفاده", "🔗 راهنمای اتصال", "راهنمای اتصال", "آموزش", "راهنما",
+    "💡 اموزش استفاده", "اموزش استفاده", "اموزش", "آموزش‌استفاده", "اموزش‌استفاده",
+    "/guide", "/help", "راهنمای استفاده", "آموزش اتصال", "اموزش اتصال",
+}
+
+
+def is_guide_msg(message: types.Message) -> bool:
+    if not message.text:
+        return False
+    t = message.text.strip()
+    if t in GUIDE_TRIGGERS:
+        return True
+    clean = t.replace("\u200c", "").replace(" ", "").replace("💡", "").replace("🔗", "").replace("📖", "").replace("📚", "")
+    return any(k in clean for k in ("آموزشاستفاده", "اموزشاستفاده", "راهنمایاتصال", "آموزشاتصال", "اموزشاتصال", "آموزش", "اموزش", "راهنما"))
+
+
+@router.message(is_guide_msg)
 @router.callback_query(F.data == "guide:main")
 async def show_guide(update: types.Message | types.CallbackQuery) -> None:
     text = (
@@ -30,8 +47,14 @@ async def show_guide(update: types.Message | types.CallbackQuery) -> None:
         ]
     )
     if isinstance(update, types.CallbackQuery):
-        await update.answer()
-        await update.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        try:
+            await update.answer()
+        except Exception:
+            pass
+        try:
+            await update.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            await update.message.answer(text, parse_mode="HTML", reply_markup=markup)
     else:
         await update.answer(text, parse_mode="HTML", reply_markup=markup)
 
@@ -56,7 +79,14 @@ async def guide_android(callback: types.CallbackQuery) -> None:
             [types.InlineKeyboardButton(text="🔙 بازگشت به راهنما", callback_data="guide:main")],
         ]
     )
-    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=markup)
 
 
 @router.callback_query(F.data == "guide:ios")
@@ -79,7 +109,14 @@ async def guide_ios(callback: types.CallbackQuery) -> None:
             [types.InlineKeyboardButton(text="🔙 بازگشت به راهنما", callback_data="guide:main")],
         ]
     )
-    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=markup)
 
 
 @router.callback_query(F.data == "guide:windows")
@@ -99,7 +136,14 @@ async def guide_windows(callback: types.CallbackQuery) -> None:
             [types.InlineKeyboardButton(text="🔙 بازگشت به راهنما", callback_data="guide:main")],
         ]
     )
-    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=markup)
 
 
 @router.callback_query(F.data == "guide:mac")
@@ -118,4 +162,11 @@ async def guide_mac(callback: types.CallbackQuery) -> None:
             [types.InlineKeyboardButton(text="🔙 بازگشت به راهنما", callback_data="guide:main")],
         ]
     )
-    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=markup)

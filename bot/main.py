@@ -36,9 +36,9 @@ from bot.services.stats import record_user_activity, touch_user_last_seen_bg
 
 MENU_COMMANDS_AND_BUTTONS = {
     "🚀 خرید سرویس جدید", "🛍️ خرید سرویس", "خرید سرویس جدید", "خرید سرویس",
-    "📱 سرویس های من", "📱 سرویس‌های من", "سرویس های من", "سرویس‌های من", "سرویس ها", "سرویس‌ها", "🐍 سرویس ها", "سرویس من",
+    "📱 سرویس های من", "📱 سرویس‌های من", "سرویس های من", "سرویس‌های من", "سرویس ها", "سرویس‌ها", "🐍 سرویس ها", "سرویس من", "سرویسهای من", "سرویسهام", "کانفیگ های من", "کانفیگ‌های من",
     "♻️ تمدید سرویس", "⚡️ تمدید سرویس", "تمدید سرویس", "تمدید",
-    "💡 آموزش استفاده", "🔗 راهنمای اتصال", "آموزش استفاده", "راهنمای اتصال", "آموزش", "راهنما",
+    "💡 آموزش استفاده", "🔗 راهنمای اتصال", "آموزش استفاده", "راهنمای اتصال", "آموزش", "راهنما", "💡 اموزش استفاده", "اموزش استفاده", "اموزش", "آموزش‌استفاده", "اموزش‌استفاده",
     "💡 سوالات متداول", "سوالات متداول", "پرسش های متداول", "سوالات",
     "💰 اعتبار من", "🖥️ حساب کاربری", "اعتبار من", "حساب کاربری", "اعتبار", "کیف پول",
     "👨‍💻 تماس با پشتیبانی", "📞 پشتیبانی", "تماس با پشتیبانی", "پشتیبانی",
@@ -47,7 +47,7 @@ MENU_COMMANDS_AND_BUTTONS = {
     "🔍 پیگیری سفارش", "🔍 پیگیری اطلاعات", "پیگیری سفارش", "پیگیری اطلاعات", "پیگیری",
     "👑 پنل مدیریت", "پنل مدیریت", "مدیریت", "ادمین", "ادمین پنل",
     "بازگشت به منوی اصلی", "انصراف و بازگشت", "انصراف", "لغو", "بازگشت",
-    "/start", "/cancel", "/help", "/admin", "/menu",
+    "/start", "/cancel", "/help", "/admin", "/menu", "/services", "/guide",
 }
 
 
@@ -77,9 +77,11 @@ class NavigationFSMResetMiddleware(BaseMiddleware):
                 current_state = await state.get_state()
                 if current_state:
                     cmd = text.split()[0].lower() if text.startswith("/") else ""
+                    clean_text = text.replace("\u200c", "").replace(" ", "")
                     is_exact_cmd_or_btn = (
                         text in MENU_COMMANDS_AND_BUTTONS
-                        or cmd in {"/start", "/cancel", "/help", "/admin", "/menu"}
+                        or any(k in clean_text for k in ("آموزشاستفاده", "اموزشاستفاده", "سرویسهایمن", "سرویسمن", "خریدسرویس", "تمدیدسرویس", "اعتبارمن", "تماسباپشتیبانی"))
+                        or cmd in {"/start", "/cancel", "/help", "/admin", "/menu", "/services", "/guide"}
                     )
                     # Avoid substring reset inside free-text broadcast messages, button URLs/labels, or support tickets
                     is_short_nav_phrase = (
