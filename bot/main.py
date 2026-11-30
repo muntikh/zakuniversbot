@@ -77,25 +77,32 @@ class NavigationFSMResetMiddleware(BaseMiddleware):
                 current_state = await state.get_state()
                 if current_state:
                     cmd = text.split()[0].lower() if text.startswith("/") else ""
-                    clean_text = text.replace("\u200c", "").replace(" ", "")
-                    is_exact_cmd_or_btn = (
-                        text in MENU_COMMANDS_AND_BUTTONS
-                        or any(k in clean_text for k in ("آموزشاستفاده", "اموزشاستفاده", "سرویسهایمن", "سرویسمن", "خریدسرویس", "تمدیدسرویس", "اعتبارمن", "تماسباپشتیبانی"))
-                        or cmd in {"/start", "/cancel", "/help", "/admin", "/menu", "/services", "/guide"}
-                    )
-                    # Avoid substring reset inside free-text broadcast messages, button URLs/labels, or support tickets
-                    is_short_nav_phrase = (
-                        current_state not in FREE_TEXT_INPUT_STATES
-                        and "\n" not in text
-                        and len(text) <= 40
-                        and (
-                            text.startswith("/")
-                            or any(k in text for k in ("منوی اصلی", "انصراف", "بازگشت به منو", "پشتیبانی"))
+
+                    if current_state in FREE_TEXT_INPUT_STATES:
+                        # Inside broadcast text or button input, NEVER clear state on matching keywords!
+                        # Only clear if user explicitly cancels
+                        if text in {"/cancel", "/start", "/menu", "انصراف", "❌ انصراف", "❌ انصراف و بازگشت", "لغو"}:
+                            logger.debug(f"User explicitly cancelled free-text state: {current_state}")
+                            await state.clear()
+                    else:
+                        clean_text = text.replace("\u200c", "").replace(" ", "")
+                        is_exact_cmd_or_btn = (
+                            text in MENU_COMMANDS_AND_BUTTONS
+                            or any(k in clean_text for k in ("آموزشاستفاده", "اموزشاستفاده", "سرویسهایمن", "سرویسمن", "خریدسرویس", "تمدیدسرویس", "اعتبارمن", "تماسباپشتیبانی"))
+                            or cmd in {"/start", "/cancel", "/help", "/admin", "/menu", "/services", "/guide"}
                         )
-                    )
-                    if is_exact_cmd_or_btn or is_short_nav_phrase:
-                        logger.debug(f"Navigation text triggered; clearing state: {current_state}")
-                        await state.clear()
+                        # Avoid substring reset inside normal navigation phrases
+                        is_short_nav_phrase = (
+                            "\n" not in text
+                            and len(text) <= 40
+                            and (
+                                text.startswith("/")
+                                or any(k in text for k in ("منوی اصلی", "انصراف", "بازگشت به منو", "پشتیبانی"))
+                            )
+                        )
+                        if is_exact_cmd_or_btn or is_short_nav_phrase:
+                            logger.debug(f"Navigation text triggered; clearing state: {current_state}")
+                            await state.clear()
             elif isinstance(event, types.CallbackQuery) and event.data:
                 cdata = event.data
                 if (

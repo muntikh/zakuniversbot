@@ -349,11 +349,153 @@ def parse_inline_buttons(text: str) -> Optional[types.InlineKeyboardMarkup]:
     return types.InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
+PRESET_BROADCAST_BUTTONS = [
+    {
+        "id": "buy",
+        "btn_text": "🚀 خرید سرویس جدید",
+        "param": "buy",
+        "direct_url": None,
+    },
+    {
+        "id": "services",
+        "btn_text": "📱 سرویس‌های من",
+        "param": "services",
+        "direct_url": None,
+    },
+    {
+        "id": "guide",
+        "btn_text": "💡 آموزش استفاده",
+        "param": "guide",
+        "direct_url": None,
+    },
+    {
+        "id": "start",
+        "btn_text": "🔄 راه‌اندازی و شروع ربات",
+        "param": "start",
+        "direct_url": None,
+    },
+    {
+        "id": "support",
+        "btn_text": "👨‍💻 پشتیبانی آنلاین",
+        "param": None,
+        "direct_url": "https://t.me/zakaria_support",
+    },
+    {
+        "id": "channel",
+        "btn_text": "📢 کانال تلگرام",
+        "param": None,
+        "direct_url": "https://t.me/zakunivers",
+    },
+]
+
+
+def get_preset_url(preset: dict, bot_username: str = "zakuniversbot") -> str:
+    if preset.get("direct_url"):
+        return preset["direct_url"]
+    param = preset.get("param", "start")
+    return f"https://t.me/{bot_username}?start={param}"
+
+
+def build_preset_selection_markup(selected_ids: set[str]) -> types.InlineKeyboardMarkup:
+    keyboard: list[list[types.InlineKeyboardButton]] = []
+
+    for item in PRESET_BROADCAST_BUTTONS:
+        pid = item["id"]
+        is_sel = pid in selected_ids
+        icon = "✅" if is_sel else "➕"
+        btn_label = f"{icon} {item['btn_text']}"
+        keyboard.append([
+            types.InlineKeyboardButton(
+                text=btn_label,
+                callback_data=f"bcast:preset:toggle:{pid}",
+            )
+        ])
+
+    keyboard.append([
+        types.InlineKeyboardButton(text="✨ انتخاب همه", callback_data="bcast:preset:all"),
+        types.InlineKeyboardButton(text="🗑 حذف همه دکمه‌ها", callback_data="bcast:preset:clear"),
+    ])
+
+    count_sel = len(selected_ids)
+    done_label = f"👁 مشاهده پیش‌نمایش و تایید ({count_sel} دکمه) ⬅️" if count_sel > 0 else "👁 مشاهده پیش‌نمایش (بدون دکمه) ⬅️"
+    keyboard.append([
+        types.InlineKeyboardButton(text=done_label, callback_data="bcast:preset:done")
+    ])
+
+    keyboard.append([
+        types.InlineKeyboardButton(text="✍️ دکمه دستی", callback_data="bcast:preset:manual"),
+        types.InlineKeyboardButton(text="❌ انصراف", callback_data="bcast:cancel"),
+    ])
+
+    return types.InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def compile_broadcast_keyboard(
+    selected_preset_ids: list[str],
+    bot_username: str = "zakuniversbot",
+    custom_raw: Optional[str] = None,
+) -> Optional[types.InlineKeyboardMarkup]:
+    rows: list[list[types.InlineKeyboardButton]] = []
+    presets_map = {p["id"]: p for p in PRESET_BROADCAST_BUTTONS}
+
+    # 1. Row 1: buy (Primary CTA)
+    if "buy" in selected_preset_ids:
+        rows.append([types.InlineKeyboardButton(
+            text=presets_map["buy"]["btn_text"],
+            url=get_preset_url(presets_map["buy"], bot_username),
+        )])
+
+    # 2. Row 2: services & guide (paired together)
+    row_sg = []
+    if "services" in selected_preset_ids:
+        row_sg.append(types.InlineKeyboardButton(
+            text=presets_map["services"]["btn_text"],
+            url=get_preset_url(presets_map["services"], bot_username),
+        ))
+    if "guide" in selected_preset_ids:
+        row_sg.append(types.InlineKeyboardButton(
+            text=presets_map["guide"]["btn_text"],
+            url=get_preset_url(presets_map["guide"], bot_username),
+        ))
+    if row_sg:
+        rows.append(row_sg)
+
+    # 3. Row 3: start
+    if "start" in selected_preset_ids:
+        rows.append([types.InlineKeyboardButton(
+            text=presets_map["start"]["btn_text"],
+            url=get_preset_url(presets_map["start"], bot_username),
+        )])
+
+    # 4. Row 4: support & channel (paired together)
+    row_sc = []
+    if "support" in selected_preset_ids:
+        row_sc.append(types.InlineKeyboardButton(
+            text=presets_map["support"]["btn_text"],
+            url=get_preset_url(presets_map["support"], bot_username),
+        ))
+    if "channel" in selected_preset_ids:
+        row_sc.append(types.InlineKeyboardButton(
+            text=presets_map["channel"]["btn_text"],
+            url=get_preset_url(presets_map["channel"], bot_username),
+        ))
+    if row_sc:
+        rows.append(row_sc)
+
+    # 5. Append any custom manual buttons
+    if custom_raw:
+        custom_kb = parse_inline_buttons(custom_raw)
+        if custom_kb and custom_kb.inline_keyboard:
+            rows.extend(custom_kb.inline_keyboard)
+
+    return types.InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
 async def send_broadcast_message(
     bot: Bot,
     chat_id: int,
-    content_chat_id: int,
-    content_msg_id: int,
+    content_chat_id: Optional[int],
+    content_msg_id: Optional[int],
     reply_markup: Optional[types.InlineKeyboardMarkup],
     msg_type: str = "text",
     text_content: str = "",
@@ -362,94 +504,97 @@ async def send_broadcast_message(
 ) -> Any:
     """Delivers broadcast via copy_message and falls back to direct send with parse_mode=None."""
     # 1. Primary engine: copy_message (preserves original format, forward info, etc.)
-    try:
-        return await bot.copy_message(
+    if isinstance(content_chat_id, int) and isinstance(content_msg_id, int):
+        try:
+            return await bot.copy_message(
+                chat_id=chat_id,
+                from_chat_id=content_chat_id,
+                message_id=content_msg_id,
+                reply_markup=reply_markup,
+            )
+        except (TelegramRetryAfter, TelegramForbiddenError):
+            raise
+        except Exception as exc:
+            logger.debug(f"copy_message failed: {exc}, falling back to direct send")
+
+    # 2. Fallback to direct sending using saved file_id / text
+    cap = text_content or None
+    cap_ents = entities if cap else None
+    if msg_type == "text" or (not file_id and text_content):
+        return await bot.send_message(
             chat_id=chat_id,
-            from_chat_id=content_chat_id,
-            message_id=content_msg_id,
+            text=text_content or "📢 پیام همگانی",
+            parse_mode=None,
+            entities=entities,
             reply_markup=reply_markup,
         )
-    except (TelegramRetryAfter, TelegramForbiddenError):
-        raise
-    except Exception as copy_err:
-        # 2. Fallback to direct sending using saved file_id / text (pass parse_mode=None so DefaultBotProperties HTML doesn't clash with entities or '<')
-        cap = text_content or None
-        cap_ents = entities if cap else None
-        if msg_type == "text" and text_content:
-            return await bot.send_message(
-                chat_id=chat_id,
-                text=text_content,
-                parse_mode=None,
-                entities=entities,
-                reply_markup=reply_markup,
-            )
-        if msg_type == "photo" and file_id:
-            return await bot.send_photo(
-                chat_id=chat_id,
-                photo=file_id,
-                caption=cap,
-                parse_mode=None,
-                caption_entities=cap_ents,
-                reply_markup=reply_markup,
-            )
-        if msg_type == "video" and file_id:
-            return await bot.send_video(
-                chat_id=chat_id,
-                video=file_id,
-                caption=cap,
-                parse_mode=None,
-                caption_entities=cap_ents,
-                reply_markup=reply_markup,
-            )
-        if msg_type == "video_note" and file_id:
-            return await bot.send_video_note(
-                chat_id=chat_id,
-                video_note=file_id,
-                reply_markup=reply_markup,
-            )
-        if msg_type == "animation" and file_id:
-            return await bot.send_animation(
-                chat_id=chat_id,
-                animation=file_id,
-                caption=cap,
-                parse_mode=None,
-                caption_entities=cap_ents,
-                reply_markup=reply_markup,
-            )
-        if msg_type == "document" and file_id:
-            return await bot.send_document(
-                chat_id=chat_id,
-                document=file_id,
-                caption=cap,
-                parse_mode=None,
-                caption_entities=cap_ents,
-                reply_markup=reply_markup,
-            )
-        if msg_type == "voice" and file_id:
-            return await bot.send_voice(
-                chat_id=chat_id,
-                voice=file_id,
-                caption=cap,
-                parse_mode=None,
-                caption_entities=cap_ents,
-                reply_markup=reply_markup,
-            )
-        if msg_type == "audio" and file_id:
-            return await bot.send_audio(
-                chat_id=chat_id,
-                audio=file_id,
-                caption=cap,
-                parse_mode=None,
-                caption_entities=cap_ents,
-                reply_markup=reply_markup,
-            )
-        if msg_type == "sticker" and file_id:
-            return await bot.send_sticker(
-                chat_id=chat_id,
-                sticker=file_id,
-                reply_markup=reply_markup,
-            )
-        raise copy_err
+    if msg_type == "photo" and file_id:
+        return await bot.send_photo(
+            chat_id=chat_id,
+            photo=file_id,
+            caption=cap,
+            parse_mode=None,
+            caption_entities=cap_ents,
+            reply_markup=reply_markup,
+        )
+    if msg_type == "video" and file_id:
+        return await bot.send_video(
+            chat_id=chat_id,
+            video=file_id,
+            caption=cap,
+            parse_mode=None,
+            caption_entities=cap_ents,
+            reply_markup=reply_markup,
+        )
+    if msg_type == "video_note" and file_id:
+        return await bot.send_video_note(
+            chat_id=chat_id,
+            video_note=file_id,
+            reply_markup=reply_markup,
+        )
+    if msg_type == "animation" and file_id:
+        return await bot.send_animation(
+            chat_id=chat_id,
+            animation=file_id,
+            caption=cap,
+            parse_mode=None,
+            caption_entities=cap_ents,
+            reply_markup=reply_markup,
+        )
+    if msg_type == "document" and file_id:
+        return await bot.send_document(
+            chat_id=chat_id,
+            document=file_id,
+            caption=cap,
+            parse_mode=None,
+            caption_entities=cap_ents,
+            reply_markup=reply_markup,
+        )
+    if msg_type == "voice" and file_id:
+        return await bot.send_voice(
+            chat_id=chat_id,
+            voice=file_id,
+            caption=cap,
+            parse_mode=None,
+            caption_entities=cap_ents,
+            reply_markup=reply_markup,
+        )
+    if msg_type == "audio" and file_id:
+        return await bot.send_audio(
+            chat_id=chat_id,
+            audio=file_id,
+            caption=cap,
+            parse_mode=None,
+            caption_entities=cap_ents,
+            reply_markup=reply_markup,
+        )
+    if msg_type == "sticker" and file_id:
+        return await bot.send_sticker(
+            chat_id=chat_id,
+            sticker=file_id,
+            reply_markup=reply_markup,
+        )
+    raise RuntimeError("محتوای پیام جهت ارسال یافت نشد.")
 
 
 @router.callback_query(F.data == "admin:broadcast")
@@ -595,6 +740,7 @@ async def on_broadcast_message_received(message: types.Message, state: FSMContex
         msg_type = "sticker"
         file_id = message.sticker.file_id
 
+    default_selected = ["buy", "services", "guide", "start"]
     await state.update_data(
         content_chat_id=message.chat.id,
         content_msg_id=message.message_id,
@@ -602,65 +748,198 @@ async def on_broadcast_message_received(message: types.Message, state: FSMContex
         text_content=text_content,
         entities_data=entities_data,
         file_id=file_id,
+        selected_presets=default_selected,
+        custom_buttons_raw=None,
         buttons_raw=None,
         is_pin=False,
     )
+    await show_preset_buttons_menu(message, state)
+
+
+async def show_preset_buttons_menu(event: types.Message | types.CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    selected = set(data.get("selected_presets") or ["buy", "services", "guide", "start"])
+    await state.update_data(selected_presets=list(selected))
     await state.set_state(AdminBroadcastStates.choosing_button_option)
 
+    count_sel = len(selected)
     text = (
-        "✅ <b>محتوای پیام با موفقیت در صف پیش‌نمایش قرار گرفت!</b>\n\n"
-        "🔘 آیا مایلید به زیر این پیام <b>دکمه شیشه‌ای (لینکدار / Inline)</b> اضافه نمایید؟"
+        "🔘 <b>تنظیم دکمه‌های شیشه‌ای زیر پیام همگانی:</b>\n\n"
+        "روی هر دکمه بزنید تا فعال (✅) یا غیرفعال (➕) شود.\n"
+        f"📊 <b>دکمه‌های انتخاب‌شده:</b> {count_sel} عدد\n\n"
+        "▫️ <b>خرید اشتراک:</b> لینک مستقیم به مرحله خرید و انتخاب پلن\n"
+        "▫️ <b>سرویس‌های من:</b> دسترسی سریع به کانفیگ‌ها و سرویس‌های کاربر\n"
+        "▫️ <b>آموزش استفاده:</b> نمایش آموزش اتصال و نرم‌افزارها\n"
+        "▫️ <b>راه‌اندازی ربات:</b> استارت مجدد ربات برای کاربر\n\n"
+        "پس از انتخاب دکمه‌ها، روی <b>«مشاهده پیش‌نمایش و تایید»</b> کلیک کنید:"
     )
+    markup = build_preset_selection_markup(selected)
 
+    if isinstance(event, types.CallbackQuery):
+        try:
+            await event.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            await event.message.answer(text, parse_mode="HTML", reply_markup=markup)
+    else:
+        await event.answer(text, parse_mode="HTML", reply_markup=markup)
+
+
+@router.callback_query(AdminBroadcastStates.choosing_button_option, F.data.startswith("bcast:preset:toggle:"))
+@router.callback_query(F.data.startswith("bcast:preset:toggle:"))
+async def on_toggle_preset_button(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        return
+    preset_id = callback.data.split(":")[3]
+    data = await state.get_data()
+    selected = set(data.get("selected_presets") or [])
+    if preset_id in selected:
+        selected.remove(preset_id)
+        toast = "❌ دکمه حذف شد"
+    else:
+        selected.add(preset_id)
+        toast = "✅ دکمه اضافه شد"
+    await state.update_data(selected_presets=list(selected))
+
+    count_sel = len(selected)
+    text = (
+        "🔘 <b>تنظیم دکمه‌های شیشه‌ای زیر پیام همگانی:</b>\n\n"
+        "روی هر دکمه بزنید تا فعال (✅) یا غیرفعال (➕) شود.\n"
+        f"📊 <b>دکمه‌های انتخاب‌شده:</b> {count_sel} عدد\n\n"
+        "▫️ <b>خرید اشتراک:</b> لینک مستقیم به مرحله خرید و انتخاب پلن\n"
+        "▫️ <b>سرویس‌های من:</b> دسترسی سریع به کانفیگ‌ها و سرویس‌های کاربر\n"
+        "▫️ <b>آموزش استفاده:</b> نمایش آموزش اتصال و نرم‌افزارها\n"
+        "▫️ <b>راه‌اندازی ربات:</b> استارت مجدد ربات برای کاربر\n\n"
+        "پس از انتخاب دکمه‌ها، روی <b>«مشاهده پیش‌نمایش و تایید»</b> کلیک کنید:"
+    )
+    markup = build_preset_selection_markup(selected)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        pass
+    try:
+        await callback.answer(toast)
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "bcast:preset:all")
+async def on_select_all_preset_buttons(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        return
+    all_ids = [p["id"] for p in PRESET_BROADCAST_BUTTONS]
+    await state.update_data(selected_presets=all_ids)
+    count_sel = len(all_ids)
+    text = (
+        "🔘 <b>تنظیم دکمه‌های شیشه‌ای زیر پیام همگانی:</b>\n\n"
+        "روی هر دکمه بزنید تا فعال (✅) یا غیرفعال (➕) شود.\n"
+        f"📊 <b>دکمه‌های انتخاب‌شده:</b> {count_sel} عدد\n\n"
+        "▫️ <b>خرید اشتراک:</b> لینک مستقیم به مرحله خرید و انتخاب پلن\n"
+        "▫️ <b>سرویس‌های من:</b> دسترسی سریع به کانفیگ‌ها و سرویس‌های کاربر\n"
+        "▫️ <b>آموزش استفاده:</b> نمایش آموزش اتصال و نرم‌افزارها\n"
+        "▫️ <b>راه‌اندازی ربات:</b> استارت مجدد ربات برای کاربر\n\n"
+        "پس از انتخاب دکمه‌ها، روی <b>«مشاهده پیش‌نمایش و تایید»</b> کلیک کنید:"
+    )
+    markup = build_preset_selection_markup(set(all_ids))
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        pass
+    try:
+        await callback.answer("همه دکمه‌ها فعال شدند ✅")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "bcast:preset:clear")
+async def on_clear_all_preset_buttons(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        return
+    await state.update_data(selected_presets=[])
+    text = (
+        "🔘 <b>تنظیم دکمه‌های شیشه‌ای زیر پیام همگانی:</b>\n\n"
+        "روی هر دکمه بزنید تا فعال (✅) یا غیرفعال (➕) شود.\n"
+        "📊 <b>دکمه‌های انتخاب‌شده:</b> ۰ عدد (بدون دکمه)\n\n"
+        "▫️ <b>خرید اشتراک:</b> لینک مستقیم به مرحله خرید و انتخاب پلن\n"
+        "▫️ <b>سرویس‌های من:</b> دسترسی سریع به کانفیگ‌ها و سرویس‌های کاربر\n"
+        "▫️ <b>آموزش استفاده:</b> نمایش آموزش اتصال و نرم‌افزارها\n"
+        "▫️ <b>راه‌اندازی ربات:</b> استارت مجدد ربات برای کاربر\n\n"
+        "پس از انتخاب دکمه‌ها، روی <b>«مشاهده پیش‌نمایش و تایید»</b> کلیک کنید:"
+    )
+    markup = build_preset_selection_markup(set())
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        pass
+    try:
+        await callback.answer("همه دکمه‌ها حذف شدند 🗑")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "bcast:preset:done")
+async def on_preset_buttons_done(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    await render_broadcast_preview(callback.bot, callback.message.chat.id, state)
+
+
+@router.callback_query(F.data == "bcast:preset:manual")
+async def on_preset_manual_button_request(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        return
+    await state.set_state(AdminBroadcastStates.entering_buttons)
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    text = (
+        "⌨️ <b>ورود دستی دکمه شیشه‌ای دلخواه:</b>\n\n"
+        "لطفاً متن و لینک دکمه خود را با فرمت <code>عنوان + لینک</code> ارسال فرمایید:\n\n"
+        "▫️ <b>نمونه یک دکمه:</b>\n"
+        "<code>کانال اطلاع‌رسانی + https://t.me/zakunivers</code>\n\n"
+        "▫️ <b>نمونه دو دکمه در یک ردیف (با علامت |):</b>\n"
+        "<code>کانال ما + https://t.me/zakunivers | پشتیبانی + https://t.me/zakaria_support</code>"
+    )
     markup = types.InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                types.InlineKeyboardButton(text="➕ افزودن دکمه شیشه‌ای", callback_data="bcast:btn:add"),
-                types.InlineKeyboardButton(text="⏩ بدون دکمه (مشاهده پیش‌نمایش)", callback_data="bcast:btn:skip"),
-            ],
-            [
-                types.InlineKeyboardButton(text="❌ انصراف و لغو", callback_data="bcast:cancel")
-            ],
+            [types.InlineKeyboardButton(text="🔙 بازگشت به دکمه‌های آماده", callback_data="bcast:btn:add")],
+            [types.InlineKeyboardButton(text="❌ انصراف", callback_data="bcast:cancel")],
         ]
     )
-
-    await message.answer(text, parse_mode="HTML", reply_markup=markup)
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
 
 
 @router.callback_query(AdminBroadcastStates.choosing_button_option, F.data == "bcast:btn:add")
 @router.callback_query(AdminBroadcastStates.entering_buttons, F.data == "bcast:btn:add")
 @router.callback_query(AdminBroadcastStates.confirming_broadcast, F.data == "bcast:btn:add")
+@router.callback_query(F.data == "bcast:btn:add")
 async def ask_broadcast_buttons(callback: types.CallbackQuery, state: FSMContext) -> None:
     if not is_admin(callback.from_user.id):
         return
-
     try:
         await callback.answer()
     except Exception:
         pass
-    await state.set_state(AdminBroadcastStates.entering_buttons)
+    await show_preset_buttons_menu(callback, state)
 
-    text = (
-        "⌨️ <b>تنظیم دکمه‌های شیشه‌ای زیر پیام همگانی:</b>\n\n"
-        "لطفاً متن و لینک دکمه‌های خود را با فرمت <code>عنوان + لینک</code> ارسال فرمایید:\n\n"
-        "▫️ <b>نمونه یک دکمه:</b>\n"
-        "<code>کانال رسمی + https://t.me/zakunivers</code>\n\n"
-        "▫️ <b>نمونه چند دکمه در خطوط جداگانه:</b>\n"
-        "<code>کانال تلگرام + https://t.me/zakunivers</code>\n"
-        "<code>خرید اشتراک + @zakuniversbot</code>\n"
-        "<code>پشتیبانی آنلاین + https://t.me/zakaria_support</code>\n\n"
-        "▫️ <b>نمونه دو دکمه در یک ردیف (با علامت |):</b>\n"
-        "<code>کانال ما + https://t.me/... | پشتیبانی + https://t.me/...</code>"
-    )
 
-    markup = types.InlineKeyboardMarkup(
-        inline_keyboard=[
-            [types.InlineKeyboardButton(text="⏩ رد شدن بدون دکمه", callback_data="bcast:btn:skip")],
-            [types.InlineKeyboardButton(text="❌ انصراف", callback_data="bcast:cancel")],
-        ]
-    )
-
-    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+@router.callback_query(AdminBroadcastStates.choosing_button_option, F.data == "bcast:btn:skip")
+@router.callback_query(AdminBroadcastStates.entering_buttons, F.data == "bcast:btn:skip")
+@router.callback_query(AdminBroadcastStates.confirming_broadcast, F.data == "bcast:btn:skip")
+@router.callback_query(F.data == "bcast:btn:skip")
+async def skip_broadcast_buttons(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(callback.from_user.id):
+        return
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    await state.update_data(selected_presets=[], custom_buttons_raw=None, buttons_raw=None)
+    await render_broadcast_preview(callback.bot, callback.message.chat.id, state)
 
 
 @router.message(AdminBroadcastStates.entering_buttons, F.text)
@@ -679,30 +958,16 @@ async def process_broadcast_buttons_input(message: types.Message, state: FSMCont
             parse_mode="HTML",
             reply_markup=types.InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [types.InlineKeyboardButton(text="⏩ رد شدن بدون دکمه", callback_data="bcast:btn:skip")],
+                    [types.InlineKeyboardButton(text="🔙 بازگشت به دکمه‌های آماده", callback_data="bcast:btn:add")],
+                    [types.InlineKeyboardButton(text="⏩ مشاهده پیش‌نمایش", callback_data="bcast:preset:done")],
                     [types.InlineKeyboardButton(text="❌ انصراف", callback_data="bcast:cancel")],
                 ]
             ),
         )
         return
 
-    await state.update_data(buttons_raw=raw_text)
+    await state.update_data(custom_buttons_raw=raw_text)
     await render_broadcast_preview(message.bot, message.chat.id, state)
-
-
-@router.callback_query(AdminBroadcastStates.choosing_button_option, F.data == "bcast:btn:skip")
-@router.callback_query(AdminBroadcastStates.entering_buttons, F.data == "bcast:btn:skip")
-@router.callback_query(AdminBroadcastStates.confirming_broadcast, F.data == "bcast:btn:skip")
-async def skip_broadcast_buttons(callback: types.CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id):
-        return
-
-    try:
-        await callback.answer()
-    except Exception:
-        pass
-    await state.update_data(buttons_raw=None)
-    await render_broadcast_preview(callback.bot, callback.message.chat.id, state)
 
 
 async def render_broadcast_preview(bot: Bot, admin_chat_id: int, state: FSMContext) -> None:
@@ -714,11 +979,25 @@ async def render_broadcast_preview(bot: Bot, admin_chat_id: int, state: FSMConte
     entities_data = data.get("entities_data", [])
     entities = [types.MessageEntity(**e) for e in entities_data] if entities_data else None
     file_id = data.get("file_id")
+    selected_presets = data.get("selected_presets") or []
+    custom_raw = data.get("custom_buttons_raw")
     buttons_raw = data.get("buttons_raw")
     target_title = data.get("target_title", "همه کاربران")
     is_pin = data.get("is_pin", False)
 
-    reply_markup = parse_inline_buttons(buttons_raw) if buttons_raw else None
+    bot_user = None
+    try:
+        bot_user = await bot.get_me()
+    except Exception:
+        pass
+    bot_username = bot_user.username if bot_user and bot_user.username else "zakuniversbot"
+
+    if selected_presets or custom_raw:
+        reply_markup = compile_broadcast_keyboard(selected_presets, bot_username, custom_raw)
+    elif buttons_raw:
+        reply_markup = parse_inline_buttons(buttons_raw)
+    else:
+        reply_markup = None
 
     await bot.send_message(
         chat_id=admin_chat_id,
@@ -754,7 +1033,11 @@ async def render_broadcast_preview(bot: Bot, admin_chat_id: int, state: FSMConte
         )
 
     pin_badge = "🟢 فعال (سنجاق می‌شود)" if is_pin else "🔴 غیرفعال"
-    btn_badge = "🟢 متصل شد" if reply_markup else "⚪️ ندارد"
+    btn_count = len(selected_presets)
+    if reply_markup:
+        btn_badge = f"🟢 متصل شد ({btn_count} دکمه)" if btn_count else "🟢 متصل شد"
+    else:
+        btn_badge = "⚪️ ندارد"
 
     if preview_ok:
         control_text = (
@@ -838,11 +1121,30 @@ async def toggle_broadcast_pin(callback: types.CallbackQuery, state: FSMContext)
     await state.update_data(is_pin=is_pin)
 
     target_title = data.get("target_title", "همه کاربران")
+    selected_presets = data.get("selected_presets") or []
+    custom_raw = data.get("custom_buttons_raw")
     buttons_raw = data.get("buttons_raw")
-    reply_markup = parse_inline_buttons(buttons_raw) if buttons_raw else None
+
+    bot_user = None
+    try:
+        bot_user = await callback.bot.get_me()
+    except Exception:
+        pass
+    bot_username = bot_user.username if bot_user and bot_user.username else "zakuniversbot"
+
+    if selected_presets or custom_raw:
+        reply_markup = compile_broadcast_keyboard(selected_presets, bot_username, custom_raw)
+    elif buttons_raw:
+        reply_markup = parse_inline_buttons(buttons_raw)
+    else:
+        reply_markup = None
 
     pin_badge = "🟢 فعال (سنجاق می‌شود)" if is_pin else "🔴 غیرفعال"
-    btn_badge = "🟢 متصل شد" if reply_markup else "⚪️ ندارد"
+    btn_count = len(selected_presets)
+    if reply_markup:
+        btn_badge = f"🟢 متصل شد ({btn_count} دکمه)" if btn_count else "🟢 متصل شد"
+    else:
+        btn_badge = "⚪️ ندارد"
     pin_btn_text = "📌 پین کردن: 🔴 خاموش" if not is_pin else "📌 پین کردن: 🟢 روشن"
 
     control_text = (
@@ -909,10 +1211,24 @@ async def execute_broadcast(callback: types.CallbackQuery, state: FSMContext) ->
     entities_data = data.get("entities_data", [])
     entities = [types.MessageEntity(**e) for e in entities_data] if entities_data else None
     file_id = data.get("file_id")
+    selected_presets = data.get("selected_presets") or []
+    custom_raw = data.get("custom_buttons_raw")
     buttons_raw = data.get("buttons_raw")
     is_pin = data.get("is_pin", False)
 
-    reply_markup = parse_inline_buttons(buttons_raw) if buttons_raw else None
+    bot_user = None
+    try:
+        bot_user = await callback.bot.get_me()
+    except Exception:
+        pass
+    bot_username = bot_user.username if bot_user and bot_user.username else "zakuniversbot"
+
+    if selected_presets or custom_raw:
+        reply_markup = compile_broadcast_keyboard(selected_presets, bot_username, custom_raw)
+    elif buttons_raw:
+        reply_markup = parse_inline_buttons(buttons_raw)
+    else:
+        reply_markup = None
 
     async with AsyncSessionLocal() as session:
         if target == "buyers":
