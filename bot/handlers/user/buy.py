@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import random
 import string
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from aiogram import F, Router, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from loguru import logger
 
 from bot.config import is_admin_user, settings
@@ -618,16 +618,32 @@ async def pay_wallet(callback: types.CallbackQuery, state: FSMContext) -> None:
             pass
 
     except Exception as exc:
-        logger.error(f"Wallet provision failed: {exc}")
+        logger.exception(f"Wallet provision failed: {exc}")
         async with AsyncSessionLocal() as session:
             await set_order_status(session, order.id, OrderStatus.PAID_PENDING_PROVISION)
+        retry_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔄 تلاش مجدد جهت دریافت کانفیگ",
+                        callback_data=f"user_delivery:direct:{order.id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🔙 منوی اصلی",
+                        callback_data="buy:cancel",
+                    )
+                ],
+            ]
+        )
         await callback.message.edit_text(
             f"🎉 <b>پرداخت شما با موفقیت انجام شد!</b>\n\n"
             f"💵 مبلغ <b>{final_price:,} تومان</b> از موجودی کیف پول شما کسر گردید.\n"
             f"📌 کد سفارش: <code>{order.id}</code>\n\n"
-            f"⏳ کانفیگ شما به زودی صادر و ارسال خواهد شد.",
+            f"⏳ مشکلی در دریافت اولیه کانفیگ رخ داد. لطفاً دکمه تلاش مجدد را بزنید:",
             parse_mode="HTML",
-            reply_markup=after_delivery_kb(),
+            reply_markup=retry_kb,
         )
 
 
@@ -877,12 +893,29 @@ async def user_choose_direct(callback: types.CallbackQuery, state: FSMContext) -
         data_limit = fresh_user.get("data_limit", exact_bytes)
 
     except Exception as exc:
-        logger.error(f"User direct provision failed: {exc}")
+        logger.exception(f"User direct provision failed for order {order_id}: {exc}")
+        retry_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔄 تلاش مجدد جهت ساخت و دریافت کانفیگ",
+                        callback_data=f"user_delivery:direct:{order_id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💰 نگه‌داشتن در کیف پول",
+                        callback_data=f"user_delivery:wallet:{order_id}",
+                    )
+                ],
+            ]
+        )
         await callback.message.edit_text(
             f"🚨 <b>خطا در ساخت اکانت در پنل!</b>\n\n"
-            f"مبلغ <b>{amount_toman:,} تومان</b> در کیف پول شما کاملاً محفوظ است.\n"
-            f"پشتیبانی فنی در حال بررسی می‌باشد.",
+            f"مبلغ <b>{amount_toman:,} تومان</b> در کیف پول شما کاملاً محفوظ است.\n\n"
+            f"می‌توانید مجدداً تلاش نمایید یا مبلغ را در کیف پول نگه دارید:",
             parse_mode="HTML",
+            reply_markup=retry_kb,
         )
         return
 

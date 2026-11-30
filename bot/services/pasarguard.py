@@ -121,8 +121,20 @@ class PasarGuardClient:
                     if resp.status == 403:
                         body = await resp.json()
                         raise PermissionError(body.get("detail", "Permission denied"))
+                    if 400 <= resp.status < 500 and resp.status != 401:
+                        resp.raise_for_status()
                     resp.raise_for_status()
                     return await resp.json()
+            except aiohttp.ClientResponseError as exc:
+                # Do not retry 4xx client errors (400, 404, 409, 422)
+                if 400 <= exc.status < 500:
+                    raise
+                if attempt < retry - 1:
+                    wait = 2 ** attempt
+                    logger.warning(f"PasarGuard request failed (attempt {attempt+1}): {exc}. Retrying in {wait}s")
+                    await asyncio.sleep(wait)
+                else:
+                    raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if attempt < retry - 1:
                     wait = 2 ** attempt
@@ -186,6 +198,17 @@ class PasarGuardClient:
                 return user_data
             except aiohttp.ClientResponseError as exc:
                 if exc.status == 409:
+                    if note:
+                        for candidate in (username, f"m{username}"):
+                            try:
+                                existing = await self.get_user(candidate, force_fresh=True)
+                                if existing and existing.get("note") == note:
+                                    logger.info(
+                                        f"PasarGuard: کاربر '{candidate}' با مشخصه '{note}' از قبل در پنل موجود است و مجدداً استفاده شد."
+                                    )
+                                    return existing
+                            except Exception:
+                                pass
                     logger.warning(f"Username '{username}' taken, retrying ({attempt+1}/5)")
                     continue
                 raise
