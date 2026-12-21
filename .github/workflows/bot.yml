@@ -45,11 +45,13 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore Persistent Database State
+        id: restore
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
           # Decrypts and restores database from tracked data/database_state.enc
-          python -m bot.db.state_sync restore || true
+          # Fail loudly instead of silently booting on an empty DB!
+          python -m bot.db.state_sync restore
           python -m bot.db.sync_plans || true
 
       - name: Run Zak Univers Bot (Relay Shift)
@@ -69,12 +71,12 @@ jobs:
           python -m bot.main
 
       - name: Auto-Save Database State to GitHub
-        if: always()
+        if: always() && steps.restore.outcome == 'success'
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
           # Encrypt and export latest state from SQLite to AES-256 state file
-          python -m bot.db.state_sync export || true
+          python -m bot.db.state_sync export || echo "Export skipped by safety guard"
           
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

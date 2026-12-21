@@ -40,8 +40,27 @@ def _get_fernet_key() -> bytes:
     return base64.urlsafe_b64encode(key_bytes)
 
 
+def _default_for_sqlite_type(col_type: str):
+    t = (col_type or "").upper()
+    if any(k in t for k in ("INT", "BOOL", "REAL", "FLOA", "DOUB", "NUM")):
+        return 0
+    return ""
+
+
+def _read_existing_user_count(fernet: Fernet) -> int:
+    if not os.path.exists(ENC_FILE):
+        return 0
+    try:
+        with open(ENC_FILE, "rb") as f:
+            raw_json = fernet.decrypt(f.read()).decode("utf-8")
+        dump = json.loads(raw_json)
+        return len(dump.get("tables", {}).get("users", []))
+    except Exception:
+        return 0
+
+
 def export_state() -> bool:
-    """Exports SQLite tables to an AES-256 encrypted state file."""
+    """Exports SQLite tables to an AES-256 encrypted state file with anti-wipe protection."""
     if not os.path.exists(DB_FILE):
         logger.warning(f"Database file {DB_FILE} does not exist. Skipping export.")
         return False
@@ -73,11 +92,23 @@ def export_state() -> bool:
 
     conn.close()
 
+    fernet = Fernet(_get_fernet_key())
+
+    # Safety guard: refuse to overwrite a rich backup with a catastrophically shrunk DB
+    force_export = os.environ.get("FORCE_STATE_EXPORT") == "1"
+    prev_users = _read_existing_user_count(fernet)
+    new_users = len(dump["tables"].get("users", []))
+    if not force_export and prev_users >= 100 and new_users < int(prev_users * 0.5):
+        logger.error(
+            f"SAFETY ABORT: Refusing to overwrite {ENC_FILE} ({prev_users} users) "
+            f"with catastrophically shrunk database ({new_users} users)!"
+        )
+        return False
+
     # Serialize JSON
     raw_json = json.dumps(dump, ensure_ascii=False, indent=2).encode("utf-8")
 
     # Encrypt with Fernet (AES-128-CBC + HMAC-SHA256)
-    fernet = Fernet(_get_fernet_key())
     encrypted_bytes = fernet.encrypt(raw_json)
 
     with open(ENC_FILE, "wb") as f:
@@ -88,12 +119,12 @@ def export_state() -> bool:
 
 
 def restore_state() -> bool:
-    """Restores database from AES-256 encrypted state file."""
+    """Restores database from AES-256 encrypted state file with full schema-evolution safety."""
     if not os.path.exists(ENC_FILE):
         logger.info(f"No encrypted state file found at {ENC_FILE}. Initializing fresh tables.")
         from bot.db.database import init_db
         asyncio.run(init_db())
-        return False
+        return True
 
     fernet = Fernet(_get_fernet_key())
     try:
@@ -111,28 +142,56 @@ def restore_state() -> bool:
 
     tables_data = dump.get("tables", {})
     if not tables_data:
+        logger.error("Encrypted state file contains no tables.")
         return False
 
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
 
-    for table, rows in tables_data.items():
-        if not rows:
-            continue
-        cols = list(rows[0].keys())
-        placeholders = ", ".join(["?"] * len(cols))
-        col_names = ", ".join([f'"{c}"' for c in cols])
-        query = f"INSERT OR REPLACE INTO {table} ({col_names}) VALUES ({placeholders})"
+    try:
+        for table, rows in tables_data.items():
+            if not rows:
+                continue
 
-        values = []
-        for r in rows:
-            values.append([r.get(c) for c in cols])
+            # Inspect actual SQLite schema so older snapshots NEVER fail on new NOT NULL columns
+            schema_rows = cursor.execute(f'PRAGMA table_info("{table}")').fetchall()
+            if not schema_rows:
+                logger.warning(f"Skipping unknown table '{table}' not in current schema")
+                continue
 
-        cursor.executemany(query, values)
-        logger.info(f"Restored table '{table}': {len(values)} records")
+            live_cols = {r[1] for r in schema_rows}
+            source_cols = [c for c in rows[0].keys() if c in live_cols]
+            extra_fallbacks: list[tuple[str, object]] = []
+            for r in schema_rows:
+                col_name, col_type, notnull, dflt_value, pk = r[1], r[2], r[3], r[4], r[5]
+                if col_name not in source_cols and notnull and dflt_value is None and not pk:
+                    extra_fallbacks.append((col_name, _default_for_sqlite_type(col_type)))
 
-    conn.commit()
-    conn.close()
+            insert_cols = source_cols + [c for c, _ in extra_fallbacks]
+            placeholders = ", ".join(["?"] * len(insert_cols))
+            col_names = ", ".join([f'"{c}"' for c in insert_cols])
+            query = f'INSERT OR REPLACE INTO "{table}" ({col_names}) VALUES ({placeholders})'
+
+            values = []
+            for row in rows:
+                vals = [row.get(c) for c in source_cols] + [dv for _, dv in extra_fallbacks]
+                values.append(vals)
+
+            cursor.executemany(query, values)
+            logger.info(f"Restored table '{table}': {len(values)} records")
+
+        # Backfill original_amount_toman on legacy orders so tracking/analytics stay exact
+        cursor.execute(
+            "UPDATE orders SET original_amount_toman = amount_toman "
+            "WHERE (original_amount_toman IS NULL OR original_amount_toman = 0) AND amount_toman > 0"
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
     logger.info("Encrypted database state restoration complete.")
     return True
 
@@ -140,6 +199,8 @@ def restore_state() -> bool:
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else "export"
     if action == "restore":
-        restore_state()
+        ok = restore_state()
+        sys.exit(0 if ok else 1)
     else:
-        export_state()
+        ok = export_state()
+        sys.exit(0 if ok else 1)
