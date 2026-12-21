@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from html import escape as html_escape
+
 from aiogram import F, Router, types
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -7,6 +9,7 @@ from aiogram.fsm.state import State, StatesGroup
 from bot.db.crud import get_order, get_plan
 from bot.db.database import AsyncSessionLocal
 from bot.keyboards.user_kb import cancel_kb
+from bot.services.discounts import format_iran_dt
 
 router = Router(name="tracking")
 
@@ -39,7 +42,7 @@ async def process_tracking_id(message: types.Message, state: FSMContext) -> None
         order = await get_order(session, order_id)
         if not order:
             await message.answer(
-                f"❌ سفارشی با کد <code>{order_id}</code> یافت نشد.\n"
+                f"❌ سفارشی با کد <code>{html_escape(order_id)}</code> یافت نشد.\n"
                 "لطفاً کد سفارش را مجدداً بررسی و ارسال کنید:",
                 parse_mode="HTML",
             )
@@ -60,16 +63,27 @@ async def process_tracking_id(message: types.Message, state: FSMContext) -> None
         "EXPIRED": "⏱ منقضی شده",
         "PAID_PENDING_PROVISION": "💰 تایید شده (محفوظ در کیف پول یا صف ساخت)",
     }
-    status_str = status_translations.get(str(order.status), str(order.status))
+    raw_status = order.status.value if hasattr(order.status, "value") else str(order.status)
+    status_str = status_translations.get(raw_status, raw_status)
 
-    created_str = order.created_at.strftime("%Y/%m/%d — %H:%M") if order.created_at else "نامشخص"
+    created_str = format_iran_dt(order.created_at) if order.created_at else "نامشخص"
     plan_desc = f"{plan.data_gb:.0f} گیگ ({plan.duration_days} روز)" if plan else "پلن اختصاصی"
 
+    disc_lines = ""
+    if order.discount_code and order.discount_amount_toman and order.discount_amount_toman > 0:
+        orig_amt = order.original_amount_toman or (order.amount_toman + order.discount_amount_toman)
+        disc_lines = (
+            f"▫️ 💵 قیمت اصلی: <s>{orig_amt:,} تومان</s>\n"
+            f"▫️ 🎁 کد تخفیف (<code>{html_escape(order.discount_code)}</code>): "
+            f"<b>-{order.discount_amount_toman:,} تومان</b>\n"
+        )
+
     text = (
-        f"📋 <b>نتیجه پیگیری سفارش {order.id}:</b>\n\n"
+        f"📋 <b>نتیجه پیگیری سفارش {html_escape(order.id)}:</b>\n\n"
         f"▫️ 📊 وضعیت سفارش: <b>{status_str}</b>\n"
         f"▫️ 📦 مشخصات پلن: <b>{plan_desc}</b>\n"
-        f"▫️ 🔑 شناسه کانفیگ: <code>{order.custom_config_name or 'ثبت نشده'}</code>\n"
+        f"▫️ 🔑 شناسه کانفیگ: <code>{html_escape(order.custom_config_name or 'ثبت نشده')}</code>\n"
+        f"{disc_lines}"
         f"▫️ 💰 مبلغ سفارش: <b>{order.amount_toman:,} تومان</b>\n"
         f"▫️ 📅 زمان ثبت: <b>{created_str}</b>\n\n"
         "در صورت وجود هرگونه مغایرت با بخش «📞 پشتیبانی» در ارتباط باشید."

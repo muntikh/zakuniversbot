@@ -204,26 +204,49 @@ def delivery_choice_kb(order_id: str) -> InlineKeyboardMarkup:
     ])
 
 
-def payment_kb(wallet_balance: int, final_price: int) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text="💳 کارت به کارت", callback_data="pay:card")],
-    ]
-    if wallet_balance >= final_price:
-        rows.append([InlineKeyboardButton(
-            text=f"💰 پرداخت از کیف پول (موجودی: {wallet_balance:,} ت)",
-            callback_data="pay:wallet",
-        )])
-    rows += [
-        [InlineKeyboardButton(text="🎁 ثبت کد تخفیف", callback_data="pay:discount")],
-        [InlineKeyboardButton(text="❌ انصراف از خرید", callback_data="buy:cancel")],
-    ]
+def payment_kb(
+    wallet_balance: int,
+    final_price: int,
+    discount_code: str | None = None,
+    free_cb: str = "pay:free",
+    card_cb: str = "pay:card",
+    wallet_cb: str = "pay:wallet",
+    discount_cb: str = "pay:discount",
+    remove_discount_cb: str = "discount:remove",
+    cancel_cb: str = "buy:cancel",
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if final_price <= 0:
+        rows.append([
+            InlineKeyboardButton(
+                text="🎉 دریافت رایگان (تخفیف ۱۰۰٪)",
+                callback_data=free_cb,
+            )
+        ])
+    else:
+        rows.append([InlineKeyboardButton(text="💳 کارت به کارت", callback_data=card_cb)])
+        if wallet_balance >= final_price:
+            rows.append([InlineKeyboardButton(
+                text=f"💰 پرداخت از کیف پول (موجودی: {wallet_balance:,} ت)",
+                callback_data=wallet_cb,
+            )])
+
+    if discount_code:
+        rows.append([
+            InlineKeyboardButton(text="🔄 تغییر کد تخفیف", callback_data=discount_cb),
+            InlineKeyboardButton(text="🗑 حذف کد تخفیف", callback_data=remove_discount_cb),
+        ])
+    else:
+        rows.append([InlineKeyboardButton(text="🎁 ثبت کد تخفیف", callback_data=discount_cb)])
+
+    rows.append([InlineKeyboardButton(text="❌ انصراف از خرید", callback_data=cancel_cb)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def discount_cancel_kb() -> InlineKeyboardMarkup:
+def discount_cancel_kb(cancel_cb: str = "discount:cancel") -> InlineKeyboardMarkup:
     """Returns back to payment pre-invoice without cancelling the order."""
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 بازگشت به پیش‌فاکتور", callback_data="discount:cancel")]
+        [InlineKeyboardButton(text="🔙 بازگشت به پیش‌فاکتور", callback_data=cancel_cb)]
     ])
 
 

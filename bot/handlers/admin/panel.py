@@ -83,6 +83,9 @@ async def admin_dashboard(update: types.Message | types.CallbackQuery, state: Op
                 types.InlineKeyboardButton(text="📢 ارسال پیام همگانی", callback_data="admin:broadcast"),
             ],
             [
+                types.InlineKeyboardButton(text="🎁 مدیریت کدهای تخفیف", callback_data="admin:discounts"),
+            ],
+            [
                 types.InlineKeyboardButton(text="🔙 بستن منو", callback_data="admin:close"),
             ],
         ]

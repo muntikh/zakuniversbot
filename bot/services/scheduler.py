@@ -7,8 +7,12 @@ from loguru import logger
 
 from bot.config import settings
 from bot.db.database import AsyncSessionLocal
-from bot.db.crud import set_order_status
+from bot.db.crud import atomic_transition_order_status
 from bot.db.models import Order, OrderStatus
+from bot.services.discounts import (
+    release_discount_for_order,
+    release_expired_unsubmitted_reservations,
+)
 from sqlalchemy import select
 
 scheduler = AsyncIOScheduler(timezone="Asia/Tehran")
@@ -17,7 +21,9 @@ scheduler = AsyncIOScheduler(timezone="Asia/Tehran")
 async def _expire_pending_orders() -> None:
     """
     Every 5 minutes: expire orders that have been PENDING or AWAITING_RECEIPT
-    for longer than ORDER_EXPIRY_MINUTES without a receipt being submitted.
+    for longer than ORDER_EXPIRY_MINUTES without a receipt being submitted,
+    and release their reserved discount quotas atomically.
+    Also releases unsubmitted RESERVED discount slots from RENEW / EXTRA flows.
     """
     cutoff = datetime.utcnow() - timedelta(minutes=settings.order_expiry_minutes)
     async with AsyncSessionLocal() as session:
@@ -32,8 +38,26 @@ async def _expire_pending_orders() -> None:
         )
         orders = result.scalars().all()
         for order in orders:
-            logger.info(f"Auto-expiring order {order.id} (created {order.created_at})")
-            await set_order_status(session, order.id, OrderStatus.EXPIRED)
+            moved = await atomic_transition_order_status(
+                session,
+                order.id,
+                [OrderStatus.PENDING, OrderStatus.AWAITING_RECEIPT],
+                OrderStatus.EXPIRED,
+                commit=False,
+            )
+            if moved:
+                released = await release_discount_for_order(session, order.id, commit=False)
+                await session.commit()
+                logger.info(
+                    f"Auto-expired order {order.id} (created {order.created_at}, "
+                    f"released {released} discount reservation(s))"
+                )
+            else:
+                await session.rollback()
+
+        abandoned_released = await release_expired_unsubmitted_reservations(session, cutoff)
+        if abandoned_released > 0:
+            logger.info(f"Released {abandoned_released} expired unsubmitted discount reservation(s)")
 
 
 async def _refresh_panel_token() -> None:

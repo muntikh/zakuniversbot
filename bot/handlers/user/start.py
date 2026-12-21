@@ -115,10 +115,71 @@ async def cmd_start(message: types.Message, state: FSMContext) -> None:
             reply_markup=main_menu_inline_kb(is_admin=is_admin, user_id=user_id),
         )
 
-        # Handle deep-linking actions (e.g. from broadcast buttons)
+        # Handle deep-linking actions (e.g. from broadcast buttons & promo links)
         if deep_arg:
             clean_arg = deep_arg.lower()
-            if clean_arg in ("buy", "shop", "order", "new"):
+            if clean_arg.startswith(("promo_", "discount_", "code_")):
+                raw_code = deep_arg.split("_", 1)[1]
+                from html import escape as html_escape
+                from bot.services.discounts import (
+                    format_discount_value,
+                    format_iran_dt,
+                    format_os_fa,
+                    format_scope_fa,
+                    normalize_promo_code,
+                    preview_discount_for_deeplink,
+                )
+                async with AsyncSessionLocal() as s:
+                    ok, disc, err_msg = await preview_discount_for_deeplink(s, raw_code, user_id)
+                norm_code = normalize_promo_code(raw_code)
+                if not ok or not disc:
+                    await message.answer(
+                        f"⚠️ <b>کد تخفیف <code>{html_escape(norm_code)}</code> فعال نیست</b>\n\n"
+                        f"▫️ {err_msg}",
+                        parse_mode="HTML",
+                    )
+                else:
+                    rules = [f"▫️ 🎯 محدوده: <b>{format_scope_fa(disc.applies_to)}</b>"]
+                    if disc.target_os and disc.target_os != "ALL":
+                        rules.append(f"▫️ 📱 سیستم‌عامل: <b>{format_os_fa(disc.target_os)}</b>")
+                    if disc.min_order_toman and disc.min_order_toman > 0:
+                        rules.append(f"▫️ 📉 حداقل سفارش: <b>{disc.min_order_toman:,} تومان</b>")
+                    if disc.expire_at:
+                        rules.append(f"▫️ ⏰ اعتبار تا: <b>{format_iran_dt(disc.expire_at)}</b>")
+                    if disc.max_usage > 0:
+                        rem = max(0, disc.max_usage - disc.used_count)
+                        rules.append(f"▫️ ⚡️ ظرفیت باقی‌مانده: <b>{rem:,} نفر</b>")
+                    if disc.first_purchase_only:
+                        rules.append("▫️ 🥇 ویژه: <b>خرید اول</b>")
+                    rules_txt = "\n".join(rules)
+
+                    cta_rows = []
+                    if disc.applies_to in ("ALL", "BUY"):
+                        cta_rows.append([
+                            types.InlineKeyboardButton(
+                                text=f"🚀 خرید سرویس با کد {disc.code}",
+                                callback_data=f"buy:promo:{disc.code}",
+                            )
+                        ])
+                    if disc.applies_to in ("ALL", "RENEW"):
+                        cta_rows.append([
+                            types.InlineKeyboardButton(text="♻️ تمدید سرویس", callback_data="renew:start")
+                        ])
+                    if disc.applies_to in ("ALL", "EXTRA"):
+                        cta_rows.append([
+                            types.InlineKeyboardButton(text="♾️ خرید حجم اضافه", callback_data="extra:start")
+                        ])
+
+                    await message.answer(
+                        f"🎁 <b>کد تخفیف ویژه برای شما فعال است!</b>\n\n"
+                        f"🔑 کد تخفیف: <code>{html_escape(disc.code)}</code>\n"
+                        f"💰 مقدار هدیه: <b>{format_discount_value(disc)}</b>\n\n"
+                        f"{rules_txt}\n\n"
+                        "برای استفاده، روی گزینه زیر بزنید یا کد را در مرحله پرداخت وارد نمایید:",
+                        parse_mode="HTML",
+                        reply_markup=types.InlineKeyboardMarkup(inline_keyboard=cta_rows),
+                    )
+            elif clean_arg in ("buy", "shop", "order", "new"):
                 from bot.handlers.user.buy import buy_start
                 await buy_start(message, state)
             elif clean_arg in ("services", "my_services", "configs", "myservices"):

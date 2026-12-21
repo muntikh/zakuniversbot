@@ -3,6 +3,7 @@ from __future__ import annotations
 import random
 import string
 from datetime import datetime, timedelta, timezone
+from html import escape as html_escape
 from typing import Any, Optional
 
 from aiogram import F, Router, types
@@ -13,7 +14,9 @@ from loguru import logger
 
 from bot.config import is_admin_user, settings
 from bot.db.crud import (
+    _gen_order_id,
     atomic_confirm_order,
+    atomic_transition_order_status,
     create_order,
     create_subscription,
     deduct_wallet_balance,
@@ -25,11 +28,10 @@ from bot.db.crud import (
     get_user,
     set_order_receipt,
     set_order_status,
-    validate_and_use_discount,
 )
 from sqlalchemy import select
 from bot.db.database import AsyncSessionLocal
-from bot.db.models import OrderStatus, PaymentMethod, Plan
+from bot.db.models import Order, OrderStatus, PaymentMethod, Plan
 from bot.keyboards.user_kb import (
     admin_order_kb,
     after_delivery_kb,
@@ -46,6 +48,14 @@ from bot.keyboards.user_kb import (
 from bot.services.admin_sync import (
     save_admin_receipt_messages,
     update_all_admin_receipt_messages,
+)
+from bot.services.discounts import (
+    evaluate_discount_readonly,
+    format_discount_breakdown_lines,
+    mark_discount_receipt_submitted,
+    normalize_promo_code,
+    release_discount_for_order,
+    reserve_discount_in_tx,
 )
 from bot.services.pasarguard import panel
 from bot.services.qr import make_qr_bytes
@@ -194,16 +204,31 @@ def build_delivery_caption(
     sub_url: str,
     location: str = "نت ملی",
     tier_name: str = "تک‌کاربره",
+    original_amount: Optional[int] = None,
+    discount_code: Optional[str] = None,
+    discount_amount: int = 0,
 ) -> str:
     gb_text = "نامحدود" if data_gb == 0 else f"{data_gb:.0f} گیگ"
     day_text = "نامحدود" if duration_days == 0 else f"{duration_days} روزه"
+
+    if discount_code and discount_amount > 0 and original_amount is not None:
+        safe_code = html_escape(discount_code)
+        cost_block = (
+            f"▫️ 💵 قیمت اصلی : <s>{original_amount:,} تومان</s>\n"
+            f"▫️ 🎁 کد تخفیف (<code>{safe_code}</code>) : <b>-{discount_amount:,} تومان</b>\n"
+            f"▫️ 💰 مبلغ پرداختی : <b>{amount_toman:,} تومان</b>"
+            + (" <i>(رایگان 🎉)</i>" if amount_toman == 0 else "")
+            + "\n"
+        )
+    else:
+        cost_block = f"▫️ 💰 هزینه سرویس : <b>{amount_toman:,} تومان</b>\n"
 
     return (
         "✅ <b>فاکتور با موفقیت پرداخت گردید و سرویس شما فعال گردید</b>\n\n"
         "🔑 <b>اطلاعات سرویس شما :</b>\n\n"
         f"▫️ 📊 مشخصات / کاربر : <b>{tier_name}</b>\n"
-        f"▫️ 💰 هزینه سرویس : <b>{amount_toman:,} تومان</b>\n"
-        f"▫️ 🔑 کد سرویس : <code>{service_code}</code>\n"
+        f"{cost_block}"
+        f"▫️ 🔑 کد سرویس : <code>{html_escape(service_code)}</code>\n"
         f"▫️ 🗓 دوره پرداخت : <b>{day_text}</b>\n"
         f"▫️ 🚗 ترافیک : <b>{gb_text}</b>\n"
         "▫️ ⏳ زمان ساخت : <b>در عرض ۲ ثانیه</b>\n"
@@ -220,7 +245,11 @@ def build_delivery_caption(
 @router.message(F.text.in_({"🚀 خرید سرویس جدید", "🛍️ خرید سرویس"}))
 @router.callback_query(F.data == "buy:start")
 @router.callback_query(F.data == "buy:back_to_loc")
+@router.callback_query(F.data.startswith("buy:promo:"))
 async def buy_start(update: types.Message | types.CallbackQuery, state: FSMContext) -> None:
+    pre_promo_code: Optional[str] = None
+    if isinstance(update, types.CallbackQuery) and update.data and update.data.startswith("buy:promo:"):
+        pre_promo_code = normalize_promo_code(update.data.split(":", 2)[2])
     await state.clear()
     user_id = update.from_user.id
 
@@ -247,13 +276,22 @@ async def buy_start(update: types.Message | types.CallbackQuery, state: FSMConte
             )
             markup = pending_order_kb(existing.id)
             if isinstance(update, types.CallbackQuery):
+                await update.answer()
                 await update.message.edit_text(warn, parse_mode="HTML", reply_markup=markup)
             else:
                 await update.answer(warn, parse_mode="HTML", reply_markup=markup)
             return
 
+    if pre_promo_code:
+        await state.update_data(pre_promo_code=pre_promo_code)
+
     await state.set_state(BuyStates.choosing_mode)
     text = "💎 لوکیشن سرویست رو انتخاب کن :"
+    if pre_promo_code:
+        text = (
+            f"🎁 کد تخفیف <code>{html_escape(pre_promo_code)}</code> برای این خرید آماده است و در مرحله پیش‌فاکتور اعمال می‌شود.\n\n"
+            + text
+        )
     markup = single_mode_kb()
 
     if isinstance(update, types.CallbackQuery):
@@ -267,7 +305,28 @@ async def buy_start(update: types.Message | types.CallbackQuery, state: FSMConte
 async def cancel_existing_order(callback: types.CallbackQuery, state: FSMContext) -> None:
     order_id = callback.data.split(":")[1]
     async with AsyncSessionLocal() as session:
-        await set_order_status(session, order_id, OrderStatus.EXPIRED)
+        order = await get_order(session, order_id)
+        if not order or order.user_id != callback.from_user.id:
+            await callback.answer("سفارش یافت نشد.", show_alert=True)
+            return
+        if order.status == OrderStatus.RECEIPT_SENT:
+            await callback.answer(
+                "⏳ فیش این سفارش ارسال شده و در حال بررسی مدیریت است. امکان لغو خودکار وجود ندارد.",
+                show_alert=True,
+            )
+            return
+        moved = await atomic_transition_order_status(
+            session,
+            order_id,
+            [OrderStatus.PENDING, OrderStatus.AWAITING_RECEIPT],
+            OrderStatus.EXPIRED,
+            commit=False,
+        )
+        if moved:
+            await release_discount_for_order(session, order_id, commit=False)
+            await session.commit()
+        else:
+            await session.rollback()
     await callback.answer("سفارش قبلی لغو شد ✅")
     await buy_start(callback, state)
 
@@ -338,6 +397,8 @@ async def choose_plan_selected(callback: types.CallbackQuery, state: FSMContext)
         final_price=plan_meta["price"],
         template_id=plan_meta["template_id"],
         tier_title=plan_meta["tier_title"],
+        discount_code=None,
+        discount_amount=0,
         discount_percent=0,
     )
     await state.set_state(BuyStates.entering_config_name)
@@ -354,9 +415,15 @@ async def choose_plan_selected(callback: types.CallbackQuery, state: FSMContext)
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
 
 
-async def show_pre_invoice(update: types.Message | types.CallbackQuery, state: FSMContext) -> None:
+async def show_pre_invoice(
+    update: types.Message | types.CallbackQuery,
+    state: FSMContext,
+    notice: Optional[str] = None,
+) -> None:
     data = await state.get_data()
-    final_price = data.get("final_price", 0)
+    plan_key = data.get("plan_key", "")
+    plan_meta = ALL_OS_PLANS.get(plan_key)
+    orig_price = plan_meta["price"] if plan_meta else int(data.get("base_price", 0))
     config_name = data.get("config_name", "Zak-user")
     location_title = data.get("location_title", "نت ملی")
     os_name = data.get("os_name", "android")
@@ -365,26 +432,95 @@ async def show_pre_invoice(update: types.Message | types.CallbackQuery, state: F
     tier_title = data.get("tier_title", "تک‌کاربره")
 
     user_id = update.from_user.id
+    discount_code = data.get("discount_code")
+    discount_amount = int(data.get("discount_amount", 0))
+    final_price = orig_price
+    pre_promo_code = data.get("pre_promo_code")
+    promo_note = notice
+
     async with AsyncSessionLocal() as session:
         user = await get_user(session, user_id)
 
+        # Auto-evaluate promo code coming from deep-link OR re-verify currently applied code (read-only)
+        candidate_code = discount_code or pre_promo_code
+        if candidate_code:
+            ev = await evaluate_discount_readonly(
+                session,
+                raw_code=candidate_code,
+                user_id=user_id,
+                original_amount=orig_price,
+                scope="BUY",
+                target_os=os_name,
+            )
+            if ev.ok:
+                discount_code = ev.code
+                discount_amount = ev.discount_amount
+                final_price = ev.final_amount
+                await state.update_data(
+                    base_price=orig_price,
+                    discount_code=ev.code,
+                    discount_amount=ev.discount_amount,
+                    discount_percent=ev.effective_percent,
+                    final_price=ev.final_amount,
+                    pre_promo_code=None,
+                )
+                if pre_promo_code and not promo_note:
+                    promo_note = f"🎁 کد تخفیف <code>{html_escape(ev.code)}</code> به‌صورت خودکار اعمال شد!"
+            else:
+                discount_code = None
+                discount_amount = 0
+                final_price = orig_price
+                await state.update_data(
+                    base_price=orig_price,
+                    discount_code=None,
+                    discount_amount=0,
+                    discount_percent=0,
+                    final_price=orig_price,
+                    pre_promo_code=None,
+                )
+                if not promo_note:
+                    promo_note = f"⚠️ کد تخفیف <code>{html_escape(candidate_code)}</code> اعمال نشد: {ev.error_message}"
+        else:
+            await state.update_data(base_price=orig_price, final_price=orig_price)
+
+    price_block = format_discount_breakdown_lines(
+        original_amount=orig_price,
+        discount_code=discount_code,
+        discount_amount=discount_amount,
+        final_amount=final_price,
+    )
+    note_header = f"{promo_note}\n\n" if promo_note else ""
+    action_prompt = (
+        "روی دکمه زیر بزنید تا سرویس شما به‌صورت رایگان فعال شود:"
+        if final_price == 0
+        else "روش پرداخت مورد نظر را انتخاب نمایید:"
+    )
+
     text = (
+        f"{note_header}"
         "📋 <b>پیش‌فاکتور نهایی سفارش Zak Univers:</b>\n\n"
         f"▫️ 💎 وضعیت لوکیشن: <b>{location_title}</b>\n"
         f"▫️ 📱 سیستم‌عامل: <b>{os_title}</b>\n"
         f"▫️ 📦 پلن انتخابی: <b>{btn_text}</b>\n"
         f"▫️ 👥 مشخصات: <b>{tier_title}</b>\n"
-        f"▫️ 🔑 شناسه کانفیگ: <code>{config_name}</code>\n"
+        f"▫️ 🔑 شناسه کانفیگ: <code>{html_escape(config_name)}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"▫️ 💰 <b>مبلغ نهایی قابل پرداخت: {final_price:,} تومان</b>\n\n"
-        "روش پرداخت مورد نظر را انتخاب نمایید:"
+        f"{price_block}\n\n"
+        f"{action_prompt}"
     )
 
-    markup = payment_kb(user.balance_toman if user else 0, final_price)
+    markup = payment_kb(
+        wallet_balance=user.balance_toman if user else 0,
+        final_price=final_price,
+        discount_code=discount_code,
+    )
     await state.set_state(BuyStates.choosing_payment)
 
     if isinstance(update, types.CallbackQuery):
-        await update.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        try:
+            await update.message.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            await update.message.answer(text, parse_mode="HTML", reply_markup=markup)
     else:
         await update.answer(text, parse_mode="HTML", reply_markup=markup)
 
@@ -417,84 +553,242 @@ async def custom_config_name_message(message: types.Message, state: FSMContext) 
 
 
 # ══════════════════════════════════════════════════════════════
-# Discount Code
+# Discount Code (Read-Only Preview -> Atomic Reserve/Consume at Pay)
 # ══════════════════════════════════════════════════════════════
 
 @router.callback_query(BuyStates.choosing_payment, F.data == "pay:discount")
 async def ask_discount(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
     await state.set_state(BuyStates.entering_discount)
     await callback.message.edit_text(
         "🎁 <b>ثبت کد تخفیف</b>\n\n"
         "لطفاً کد تخفیف خود را ارسال فرمایید:\n"
-        "<i>(در صورت انصراف، روی دکمه زیر ضربه بزنید تا به پیش‌فاکتور بازگردید)</i>",
+        "<i>(کد تخفیف تا لحظه نهایی‌سازی پرداخت از سهمیه شما کسر نمی‌شود)</i>",
         parse_mode="HTML",
-        reply_markup=discount_cancel_kb(),
+        reply_markup=discount_cancel_kb("discount:cancel"),
     )
 
 
 @router.callback_query(F.data == "discount:cancel")
 async def cancel_discount_entry(callback: types.CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if not data.get("plan_key"):
+        await callback.answer("نشست خرید منقضی شده است.", show_alert=True)
+        await buy_start(callback, state)
+        return
     await callback.answer("به پیش‌فاکتور بازگشتید.")
     await show_pre_invoice(callback, state)
 
 
+@router.callback_query(BuyStates.choosing_payment, F.data == "discount:remove")
+async def remove_discount_entry(callback: types.CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    plan_meta = ALL_OS_PLANS.get(data.get("plan_key", ""))
+    orig_price = plan_meta["price"] if plan_meta else int(data.get("base_price", 0))
+    await state.update_data(
+        discount_code=None,
+        discount_amount=0,
+        discount_percent=0,
+        final_price=orig_price,
+        pre_promo_code=None,
+    )
+    await callback.answer("کد تخفیف حذف شد.")
+    await show_pre_invoice(callback, state, notice="🗑 کد تخفیف از پیش‌فاکتور حذف گردید.")
+
+
 @router.message(BuyStates.entering_discount, F.text)
 async def process_discount(message: types.Message, state: FSMContext) -> None:
-    code = message.text.strip().upper()
-    async with AsyncSessionLocal() as session:
-        discount = await validate_and_use_discount(session, code)
-
     data = await state.get_data()
-    orig_price = data.get("base_price", 0) + data.get("extra_user_price", 0)
-
-    if not discount:
-        await message.answer("❌ کد تخفیف نامعتبر یا منقضی است. لطفاً کد دیگری ارسال کنید یا /cancel را بزنید:")
+    plan_key = data.get("plan_key", "")
+    plan_meta = ALL_OS_PLANS.get(plan_key)
+    if not plan_meta:
+        await state.clear()
+        await message.answer("⚠️ نشست خرید منقضی شده است. لطفاً مجدداً از منوی اصلی خرید کنید.")
         return
 
-    final_price = int(orig_price * (1 - discount.percent / 100))
-    await state.update_data(discount_percent=discount.percent, final_price=final_price)
-    await message.answer(f"✅ کد تخفیف <b>{discount.percent}٪</b> با موفقیت اعمال گردید!")
-    await show_pre_invoice(message, state)
+    orig_price = plan_meta["price"]
+    os_name = data.get("os_name", "android")
+
+    async with AsyncSessionLocal() as session:
+        ev = await evaluate_discount_readonly(
+            session,
+            raw_code=message.text,
+            user_id=message.from_user.id,
+            original_amount=orig_price,
+            scope="BUY",
+            target_os=os_name,
+        )
+
+    if not ev.ok:
+        await message.answer(
+            f"❌ <b>کد تخفیف اعمال نشد!</b>\n\n▫️ {ev.error_message}\n\n"
+            "لطفاً کد دیگری ارسال کنید یا به پیش‌فاکتور بازگردید:",
+            parse_mode="HTML",
+            reply_markup=discount_cancel_kb("discount:cancel"),
+        )
+        return
+
+    await state.update_data(
+        base_price=orig_price,
+        discount_code=ev.code,
+        discount_amount=ev.discount_amount,
+        discount_percent=ev.effective_percent,
+        final_price=ev.final_amount,
+        pre_promo_code=None,
+    )
+    await show_pre_invoice(
+        message,
+        state,
+        notice=(
+            f"✅ کد تخفیف <code>{html_escape(ev.code)}</code> "
+            f"(<b>{ev.discount_label}</b>) با موفقیت روی پیش‌فاکتور اعمال شد!"
+        ),
+    )
 
 
 # ══════════════════════════════════════════════════════════════
-# Payment: Card-to-Card
+# Payment: Card-to-Card (Atomic Coupon Reservation inside TX)
 # ══════════════════════════════════════════════════════════════
 
 @router.callback_query(BuyStates.choosing_payment, F.data == "pay:card")
 async def pay_card(callback: types.CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
-    final_price = data.get("final_price", 0)
     plan_key = data.get("plan_key", "")
-    plan_meta = ALL_OS_PLANS.get(plan_key, list(ALL_OS_PLANS.values())[0])
-    discount_percent = data.get("discount_percent", 0)
+    plan_meta = ALL_OS_PLANS.get(plan_key)
+    if not plan_meta:
+        await callback.answer("نشست خرید منقضی شده است.", show_alert=True)
+        await buy_start(callback, state)
+        return
+
+    orig_price = plan_meta["price"]
+    os_name = data.get("os_name", "android")
+    discount_code = data.get("discount_code")
     config_name = data.get("config_name", "Zak-user")
     expiry = datetime.utcnow() + timedelta(minutes=settings.order_expiry_minutes)
 
+    final_price = orig_price
+    discount_amount = 0
+    discount_percent = 0
+    applied_code: Optional[str] = None
+
     async with AsyncSessionLocal() as session:
+        existing_pending = await get_pending_order_for_user(session, callback.from_user.id)
+        if existing_pending:
+            await callback.answer(
+                f"شما یک سفارش معلق ({existing_pending.id}) دارید.", show_alert=True
+            )
+            return
+
+        order_id = _gen_order_id()
+        while await session.get(Order, order_id):
+            order_id = _gen_order_id()
+
+        if discount_code:
+            ev, usage = await reserve_discount_in_tx(
+                session,
+                raw_code=discount_code,
+                user_id=callback.from_user.id,
+                original_amount=orig_price,
+                order_id=order_id,
+                order_type="BUY",
+                target_os=os_name,
+                usage_status="RESERVED",
+            )
+            if not ev.ok or not usage:
+                await state.update_data(
+                    discount_code=None,
+                    discount_amount=0,
+                    discount_percent=0,
+                    final_price=orig_price,
+                )
+                await callback.answer(f"⚠️ {ev.error_message[:180]}", show_alert=True)
+                await show_pre_invoice(
+                    callback,
+                    state,
+                    notice=f"⚠️ کد تخفیف <code>{html_escape(discount_code)}</code> دیگر معتبر نیست: {ev.error_message}",
+                )
+                return
+
+            if ev.final_amount <= 0:
+                await session.rollback()
+                await state.update_data(
+                    discount_code=ev.code,
+                    discount_amount=ev.discount_amount,
+                    discount_percent=ev.effective_percent,
+                    final_price=0,
+                )
+                await callback.answer("🎉 این سفارش رایگان است! از دکمه دریافت رایگان استفاده کنید.", show_alert=True)
+                await show_pre_invoice(callback, state)
+                return
+
+            applied_code = ev.code
+            discount_amount = ev.discount_amount
+            discount_percent = ev.effective_percent
+            final_price = ev.final_amount
+
         card_number = await get_setting(session, "BANK_CARD", "6063731268895845")
         bank_name = await get_setting(session, "BANK_NAME", "مهر ایران")
         card_holder = await get_setting(session, "CARD_HOLDER", "زکریا رشیدی")
 
-        db_plan_id = await get_or_create_db_plan(session, plan_meta)
+        # Lookup/create plan inside same transaction without premature commit
+        res_p = await session.execute(select(Plan).where(Plan.name == plan_meta["title"]))
+        db_plan = res_p.scalar_one_or_none()
+        if db_plan:
+            db_plan.price_toman = plan_meta["price"]
+            db_plan.data_gb = float(plan_meta["data_gb"])
+            db_plan.duration_days = plan_meta["duration"]
+            db_plan.pasarguard_template_id = plan_meta["template_id"]
+            db_plan.is_active = True
+            db_plan.show_in_menu = True
+            await session.flush()
+            db_plan_id = db_plan.id
+        else:
+            db_plan = Plan(
+                name=plan_meta["title"],
+                pasarguard_template_id=plan_meta["template_id"],
+                data_gb=float(plan_meta["data_gb"]),
+                duration_days=plan_meta["duration"],
+                price_toman=plan_meta["price"],
+                is_active=True,
+                show_in_menu=True,
+            )
+            session.add(db_plan)
+            await session.flush()
+            db_plan_id = db_plan.id
 
         order = await create_order(
             session,
             user_id=callback.from_user.id,
             plan_id=db_plan_id,
             amount_toman=final_price,
+            original_amount_toman=orig_price,
+            discount_code=applied_code,
+            discount_amount_toman=discount_amount,
             discount_applied=discount_percent,
             expires_at=expiry,
             custom_config_name=config_name,
+            status=OrderStatus.AWAITING_RECEIPT,
+            payment_method=PaymentMethod.CARD,
+            order_id=order_id,
+            commit=False,
         )
-        await set_order_status(session, order.id, OrderStatus.AWAITING_RECEIPT)
+        await session.commit()
 
     await state.update_data(order_id=order.id)
     await state.set_state(BuyStates.awaiting_receipt)
 
+    discount_info = ""
+    if applied_code and discount_amount > 0:
+        discount_info = (
+            f"💵 قیمت اصلی: <s>{orig_price:,} تومان</s>\n"
+            f"🎁 کد تخفیف (<code>{html_escape(applied_code)}</code>): <b>-{discount_amount:,} تومان</b>\n"
+        )
+
+    await callback.answer()
     await callback.message.edit_text(
         f"💳 <b>پرداخت کارت به کارت</b>\n\n"
         f"لطفاً مبلغ را به شماره کارت زیر واریز فرمایید:\n\n"
+        f"{discount_info}"
         f"💰 مبلغ قابل پرداخت (تومان):\n<code>{final_price}</code>\n"
         f"<i>(معادل {final_price:,} تومان)</i>\n\n"
         f"💳 شماره کارت بانکی:\n<code>{card_number}</code>\n"
@@ -503,7 +797,7 @@ async def pay_card(callback: types.CallbackQuery, state: FSMContext) -> None:
         f"👆 <i>(برای کپی کردن کافیست روی مبلغ یا شماره کارت لمس کنید)</i>\n\n"
         f"⏳ مهلت پرداخت: <b>{settings.order_expiry_minutes} دقیقه</b>\n"
         f"📌 کد سفارش شما: <code>{order.id}</code>\n"
-        f"🔑 نام کانفیگ درخواستی: <code>{config_name}</code>\n\n"
+        f"🔑 نام کانفیگ درخواستی: <code>{html_escape(config_name)}</code>\n\n"
         f"پس از واریز، لطفاً <b>عکس فیش پرداختی</b> را همینجا ارسال نمایید:",
         parse_mode="HTML",
         reply_markup=cancel_kb(),
@@ -511,16 +805,36 @@ async def pay_card(callback: types.CallbackQuery, state: FSMContext) -> None:
 
 
 # ══════════════════════════════════════════════════════════════
-# Payment: Wallet Balance (Direct Delivery)
+# Payment: Wallet Balance or 100%-Discount Free Order (Atomic TX)
 # ══════════════════════════════════════════════════════════════
 
 @router.callback_query(BuyStates.choosing_payment, F.data == "pay:wallet")
 async def pay_wallet(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await _pay_buy_instant(callback, state, is_free_expected=False)
+
+
+@router.callback_query(BuyStates.choosing_payment, F.data == "pay:free")
+async def pay_free(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await _pay_buy_instant(callback, state, is_free_expected=True)
+
+
+async def _pay_buy_instant(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+    is_free_expected: bool,
+) -> None:
     data = await state.get_data()
-    final_price = data.get("final_price", 0)
-    config_name = data.get("config_name", "Zak-user")
     plan_key = data.get("plan_key", "")
-    plan_meta = ALL_OS_PLANS.get(plan_key, list(ALL_OS_PLANS.values())[0])
+    plan_meta = ALL_OS_PLANS.get(plan_key)
+    if not plan_meta:
+        await callback.answer("نشست خرید منقضی شده است.", show_alert=True)
+        await buy_start(callback, state)
+        return
+
+    config_name = data.get("config_name", "Zak-user")
+    os_name = data.get("os_name", "android")
+    discount_code = data.get("discount_code")
+    orig_price = plan_meta["price"]
     template_id = plan_meta["template_id"]
     duration = plan_meta["duration"]
     data_gb = plan_meta["data_gb"]
@@ -528,32 +842,118 @@ async def pay_wallet(callback: types.CallbackQuery, state: FSMContext) -> None:
     location_title = data.get("location_title", "نت ملی")
     user_id = callback.from_user.id
 
+    final_price = orig_price
+    discount_amount = 0
+    discount_percent = 0
+    applied_code: Optional[str] = None
+
     async with AsyncSessionLocal() as session:
-        user = await get_user(session, user_id)
-        if not user or user.balance_toman < final_price:
-            await callback.answer("⚠️ موجودی کیف پول شما برای این خرید کافی نیست.", show_alert=True)
+        order_id = _gen_order_id()
+        while await session.get(Order, order_id):
+            order_id = _gen_order_id()
+
+        if discount_code:
+            ev, usage = await reserve_discount_in_tx(
+                session,
+                raw_code=discount_code,
+                user_id=user_id,
+                original_amount=orig_price,
+                order_id=order_id,
+                order_type="BUY",
+                target_os=os_name,
+                usage_status="USED",
+            )
+            if not ev.ok or not usage:
+                await state.update_data(
+                    discount_code=None,
+                    discount_amount=0,
+                    discount_percent=0,
+                    final_price=orig_price,
+                )
+                await callback.answer(f"⚠️ {ev.error_message[:180]}", show_alert=True)
+                await show_pre_invoice(
+                    callback,
+                    state,
+                    notice=f"⚠️ کد تخفیف <code>{html_escape(discount_code)}</code> دیگر معتبر نیست: {ev.error_message}",
+                )
+                return
+
+            applied_code = ev.code
+            discount_amount = ev.discount_amount
+            discount_percent = ev.effective_percent
+            final_price = ev.final_amount
+
+        if is_free_expected and final_price > 0:
+            await session.rollback()
+            await state.update_data(final_price=final_price)
+            await callback.answer("⚠️ مبلغ این سفارش صفر نیست. لطفاً روش پرداخت را انتخاب کنید.", show_alert=True)
+            await show_pre_invoice(callback, state)
             return
 
-        db_plan_id = await get_or_create_db_plan(session, plan_meta)
+        if final_price > 0:
+            desc = f"خرید سرویس {plan_meta['title']} ({config_name})"
+            if applied_code:
+                desc = f"{desc} [تخفیف: {applied_code}]"
+            new_bal = await deduct_wallet_balance(
+                session,
+                user_id=user_id,
+                amount_toman=final_price,
+                description=desc,
+                commit=False,
+            )
+            if new_bal is None:
+                await session.rollback()
+                await callback.answer("⚠️ موجودی کیف پول شما برای این خرید کافی نیست.", show_alert=True)
+                return
 
-        await deduct_wallet_balance(
-            session,
-            user_id=user_id,
-            amount_toman=final_price,
-            description=f"خرید سرویس {plan_meta['title']} ({config_name})",
-        )
+        res_p = await session.execute(select(Plan).where(Plan.name == plan_meta["title"]))
+        db_plan = res_p.scalar_one_or_none()
+        if db_plan:
+            db_plan.price_toman = plan_meta["price"]
+            db_plan.data_gb = float(plan_meta["data_gb"])
+            db_plan.duration_days = plan_meta["duration"]
+            db_plan.pasarguard_template_id = plan_meta["template_id"]
+            db_plan.is_active = True
+            db_plan.show_in_menu = True
+            await session.flush()
+            db_plan_id = db_plan.id
+        else:
+            db_plan = Plan(
+                name=plan_meta["title"],
+                pasarguard_template_id=plan_meta["template_id"],
+                data_gb=float(plan_meta["data_gb"]),
+                duration_days=plan_meta["duration"],
+                price_toman=plan_meta["price"],
+                is_active=True,
+                show_in_menu=True,
+            )
+            session.add(db_plan)
+            await session.flush()
+            db_plan_id = db_plan.id
 
         order = await create_order(
             session,
             user_id=user_id,
             plan_id=db_plan_id,
             amount_toman=final_price,
+            original_amount_toman=orig_price,
+            discount_code=applied_code,
+            discount_amount_toman=discount_amount,
+            discount_applied=discount_percent,
             custom_config_name=config_name,
+            status=OrderStatus.PROVISIONING,
+            payment_method=PaymentMethod.FREE if final_price == 0 else PaymentMethod.WALLET,
+            order_id=order_id,
+            commit=False,
         )
-        await set_order_status(session, order.id, OrderStatus.CONFIRMED)
+        await session.commit()
 
     await state.clear()
-    await callback.answer("✅ مبلغ کسر شد. در حال صدور کانفیگ...")
+    await callback.answer(
+        "🎉 کد تخفیف تایید شد. در حال صدور کانفیگ رایگان..."
+        if final_price == 0
+        else "✅ مبلغ کسر شد. در حال صدور کانفیگ..."
+    )
 
     try:
         user_data = await panel.create_user_from_template(
@@ -591,7 +991,6 @@ async def pay_wallet(callback: types.CallbackQuery, state: FSMContext) -> None:
                 expire_timestamp=expire_ts,
                 data_limit_bytes=data_limit,
             )
-            await set_order_status(session, order.id, OrderStatus.DELIVERED)
 
         qr_bytes = make_qr_bytes(sub_url)
         caption = build_delivery_caption(
@@ -602,6 +1001,9 @@ async def pay_wallet(callback: types.CallbackQuery, state: FSMContext) -> None:
             sub_url=sub_url,
             location=location_title,
             tier_name=tier_title,
+            original_amount=orig_price,
+            discount_code=applied_code,
+            discount_amount=discount_amount,
         )
         delivery_kb = after_delivery_kb(sub_url)
 
@@ -618,7 +1020,7 @@ async def pay_wallet(callback: types.CallbackQuery, state: FSMContext) -> None:
             pass
 
     except Exception as exc:
-        logger.exception(f"Wallet provision failed: {exc}")
+        logger.exception(f"Wallet/Free provision failed: {exc}")
         async with AsyncSessionLocal() as session:
             await set_order_status(session, order.id, OrderStatus.PAID_PENDING_PROVISION)
         retry_kb = InlineKeyboardMarkup(
@@ -637,9 +1039,16 @@ async def pay_wallet(callback: types.CallbackQuery, state: FSMContext) -> None:
                 ],
             ]
         )
+        pay_note = (
+            "🎉 <b>سفارش رایگان شما ثبت شد!</b>\n\n"
+            if final_price == 0
+            else (
+                "🎉 <b>پرداخت شما با موفقیت انجام شد!</b>\n\n"
+                f"💵 مبلغ <b>{final_price:,} تومان</b> از موجودی کیف پول شما کسر گردید.\n"
+            )
+        )
         await callback.message.edit_text(
-            f"🎉 <b>پرداخت شما با موفقیت انجام شد!</b>\n\n"
-            f"💵 مبلغ <b>{final_price:,} تومان</b> از موجودی کیف پول شما کسر گردید.\n"
+            f"{pay_note}"
             f"📌 کد سفارش: <code>{order.id}</code>\n\n"
             f"⏳ مشکلی در دریافت اولیه کانفیگ رخ داد. لطفاً دکمه تلاش مجدد را بزنید:",
             parse_mode="HTML",
@@ -667,13 +1076,24 @@ async def receive_receipt(message: types.Message, state: FSMContext) -> None:
             return
 
         await set_order_receipt(session, order_id, file_id, PaymentMethod.CARD)
+        await mark_discount_receipt_submitted(session, order_id=order_id)
+
+    discount_admin_line = ""
+    if order.discount_code and order.discount_amount_toman > 0:
+        orig_amt = order.original_amount_toman or (order.amount_toman + order.discount_amount_toman)
+        discount_admin_line = (
+            f"💵 قیمت اصلی: {orig_amt:,} تومان\n"
+            f"🎁 کد تخفیف: <code>{html_escape(order.discount_code)}</code> "
+            f"(-{order.discount_amount_toman:,} تومان)\n"
+        )
 
     admin_text = (
         f"🔔 <b>سفارش جدید {order_id}</b>\n\n"
         f"👤 کاربر: @{message.from_user.username or 'بدون username'} "
         f"(ID: <code>{message.from_user.id}</code>)\n"
-        f"🔑 نام درخواستی: <code>{order.custom_config_name or 'Zak-auto'}</code>\n"
-        f"💰 مبلغ: {order.amount_toman:,} تومان\n"
+        f"🔑 نام درخواستی: <code>{html_escape(order.custom_config_name or 'Zak-auto')}</code>\n"
+        f"{discount_admin_line}"
+        f"💰 مبلغ قابل واریز: <b>{order.amount_toman:,} تومان</b>\n"
         f"📅 زمان: {datetime.now().strftime('%Y/%m/%d — %H:%M')}"
     )
 
@@ -781,7 +1201,21 @@ async def admin_reject(callback: types.CallbackQuery) -> None:
                 pass
             await callback.answer("⚠️ این سفارش قبلاً پردازش شده یا قابل رد نیست.", show_alert=True)
             return
-        await set_order_status(session, order_id, OrderStatus.REJECTED)
+
+        moved = await atomic_transition_order_status(
+            session,
+            order_id,
+            [OrderStatus.RECEIPT_SENT],
+            OrderStatus.REJECTED,
+            commit=False,
+        )
+        if not moved:
+            await session.rollback()
+            await callback.answer("⚠️ این سفارش قبلاً توسط ادمین دیگری پردازش شده است.", show_alert=True)
+            return
+
+        await release_discount_for_order(session, order_id, commit=False)
+        await session.commit()
 
         base_caption = callback.message.caption or f"سفارش {order_id}"
         reject_caption = (
@@ -836,7 +1270,7 @@ async def user_choose_direct(callback: types.CallbackQuery, state: FSMContext) -
 
     async with AsyncSessionLocal() as session:
         order = await get_order(session, order_id)
-        if not order:
+        if not order or order.user_id != user_id:
             await callback.answer("سفارش یافت نشد.", show_alert=True)
             return
 
@@ -844,12 +1278,36 @@ async def user_choose_direct(callback: types.CallbackQuery, state: FSMContext) -
             await callback.answer("این سرویس قبلاً تحویل داده شده است.", show_alert=True)
             return
 
-        user = await get_user(session, user_id)
-        if not user or user.balance_toman < order.amount_toman:
-            await callback.answer("⚠️ موجودی کیف پول برای تحویل این سفارش کافی نیست.", show_alert=True)
+        if order.status == OrderStatus.PROVISIONING:
+            await callback.answer("⏳ سرویس شما هم‌اکنون در حال ساخت است. لطفاً چند لحظه صبر کنید.", show_alert=True)
+            return
+
+        if order.status not in (OrderStatus.CONFIRMED, OrderStatus.PAID_PENDING_PROVISION):
+            await callback.answer("⚠️ این سفارش آماده تحویل نیست.", show_alert=True)
+            return
+
+        needs_wallet_deduct = (order.payment_method == PaymentMethod.CARD and order.amount_toman > 0)
+        if needs_wallet_deduct:
+            user = await get_user(session, user_id)
+            if not user or user.balance_toman < order.amount_toman:
+                await callback.answer("⚠️ موجودی کیف پول برای تحویل این سفارش کافی نیست.", show_alert=True)
+                return
+
+        locked = await atomic_transition_order_status(
+            session,
+            order_id,
+            [OrderStatus.CONFIRMED, OrderStatus.PAID_PENDING_PROVISION],
+            OrderStatus.PROVISIONING,
+            commit=True,
+        )
+        if not locked:
+            await callback.answer("⏳ درخواست شما هم‌اکنون در حال پردازش است.", show_alert=True)
             return
 
         amount_toman = order.amount_toman
+        orig_amount = order.original_amount_toman or (order.amount_toman + order.discount_amount_toman)
+        disc_code = order.discount_code
+        disc_amt = order.discount_amount_toman or 0
         custom_config_name = order.custom_config_name or f"Zak-{user_id}"
 
         plan = await get_plan(session, order.plan_id)
@@ -894,6 +1352,8 @@ async def user_choose_direct(callback: types.CallbackQuery, state: FSMContext) -
 
     except Exception as exc:
         logger.exception(f"User direct provision failed for order {order_id}: {exc}")
+        async with AsyncSessionLocal() as session:
+            await set_order_status(session, order_id, OrderStatus.PAID_PENDING_PROVISION)
         retry_kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -920,6 +1380,16 @@ async def user_choose_direct(callback: types.CallbackQuery, state: FSMContext) -
         return
 
     async with AsyncSessionLocal() as session:
+        if needs_wallet_deduct:
+            bal = await deduct_wallet_balance(
+                session,
+                user_id=user_id,
+                amount_toman=amount_toman,
+                description=f"تحویل سفارش {order_id} ({marzban_username})",
+                commit=False,
+            )
+            if bal is None:
+                logger.error(f"Insufficient balance on final delivery deduct for order {order_id}")
         await create_subscription(
             session,
             user_id=user_id,
@@ -929,13 +1399,6 @@ async def user_choose_direct(callback: types.CallbackQuery, state: FSMContext) -
             expire_timestamp=expire_ts,
             data_limit_bytes=data_limit,
         )
-        await deduct_wallet_balance(
-            session,
-            user_id=user_id,
-            amount_toman=amount_toman,
-            description=f"تحویل سفارش {order_id} ({marzban_username})",
-        )
-        await set_order_status(session, order_id, OrderStatus.DELIVERED)
 
     qr_bytes = make_qr_bytes(sub_url)
     caption = build_delivery_caption(
@@ -946,6 +1409,9 @@ async def user_choose_direct(callback: types.CallbackQuery, state: FSMContext) -
         sub_url=sub_url,
         location="نت ملی",
         tier_name=tier_name,
+        original_amount=orig_amount,
+        discount_code=disc_code,
+        discount_amount=disc_amt,
     )
     delivery_kb = after_delivery_kb(sub_url)
 

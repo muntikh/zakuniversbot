@@ -5,14 +5,16 @@ import string
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.db.models import (
     BotSetting,
     Discount,
+    DiscountUsage,
     Order,
     OrderStatus,
+    PaymentMethod,
     Plan,
     Subscription,
     Transaction,
@@ -116,24 +118,40 @@ async def create_order(
     discount_applied: int = 0,
     expires_at: Optional[datetime] = None,
     custom_config_name: Optional[str] = None,
+    original_amount_toman: Optional[int] = None,
+    discount_code: Optional[str] = None,
+    discount_amount_toman: int = 0,
+    status: OrderStatus = OrderStatus.PENDING,
+    payment_method: Optional[PaymentMethod] = None,
+    order_id: Optional[str] = None,
+    commit: bool = True,
 ) -> Order:
-    order_id = _gen_order_id()
-    # Ensure unique
-    while await session.get(Order, order_id):
+    if not order_id:
         order_id = _gen_order_id()
+        while await session.get(Order, order_id):
+            order_id = _gen_order_id()
 
+    orig_amt = amount_toman if original_amount_toman is None else original_amount_toman
     order = Order(
         id=order_id,
         user_id=user_id,
         plan_id=plan_id,
-        amount_toman=amount_toman,
-        discount_applied=discount_applied,
+        amount_toman=max(0, int(amount_toman)),
+        original_amount_toman=max(0, int(orig_amt)),
+        discount_code=discount_code,
+        discount_amount_toman=max(0, int(discount_amount_toman)),
+        discount_applied=max(0, int(discount_applied)),
+        status=status,
+        payment_method=payment_method,
         expires_at=expires_at,
         custom_config_name=custom_config_name,
     )
     session.add(order)
-    await session.commit()
-    await session.refresh(order)
+    if commit:
+        await session.commit()
+        await session.refresh(order)
+    else:
+        await session.flush()
     return order
 
 
@@ -168,16 +186,35 @@ async def atomic_confirm_order(
 ) -> tuple[bool, Optional[int]]:
     """
     Atomically moves order from RECEIPT_SENT → CONFIRMED.
-    Credits user wallet balance and logs a Transaction.
+    Credits user wallet balance, finalizes any reserved discount usage, and logs a Transaction.
     Returns (True, new_balance) if this admin confirmed first, else (False, None).
     """
-    order = await session.get(Order, order_id)
-    if not order or order.status != OrderStatus.RECEIPT_SENT:
+    now = datetime.utcnow()
+    upd = await session.execute(
+        update(Order)
+        .where(Order.id == order_id, Order.status == OrderStatus.RECEIPT_SENT)
+        .values(
+            status=OrderStatus.CONFIRMED,
+            confirmed_by_admin_id=admin_id,
+            confirmed_at=now,
+        )
+    )
+    if upd.rowcount != 1:
+        await session.rollback()
         return False, None
 
-    order.status = OrderStatus.CONFIRMED
-    order.confirmed_by_admin_id = admin_id
-    order.confirmed_at = datetime.utcnow()
+    order = (
+        await session.execute(
+            select(Order).where(Order.id == order_id).execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+
+    # Finalize any RESERVED discount usage linked to this order (idempotent)
+    await session.execute(
+        update(DiscountUsage)
+        .where(DiscountUsage.order_id == order_id, DiscountUsage.status == "RESERVED")
+        .values(status="USED", used_at=now)
+    )
 
     # Credit the user's wallet (ensure user row exists)
     user = await session.get(User, order.user_id)
@@ -192,13 +229,25 @@ async def atomic_confirm_order(
         session.add(user)
         await session.flush()
 
-    user.balance_toman += order.amount_toman
-    new_balance = user.balance_toman
+    await session.execute(
+        update(User)
+        .where(User.telegram_id == order.user_id)
+        .values(balance_toman=User.balance_toman + order.amount_toman)
+    )
+    new_balance = int(
+        await session.scalar(
+            select(User.balance_toman).where(User.telegram_id == order.user_id)
+        ) or 0
+    )
 
     # Record transaction in transactions table
     txn_id = _gen_transaction_id()
     while await session.get(Transaction, txn_id):
         txn_id = _gen_transaction_id()
+
+    desc = f"شارژ حساب / تایید سفارش {order.id}"
+    if order.discount_code and order.discount_amount_toman > 0:
+        desc = f"{desc} (کد تخفیف {order.discount_code})"
 
     txn = Transaction(
         id=txn_id,
@@ -207,7 +256,7 @@ async def atomic_confirm_order(
         balance_after=new_balance,
         transaction_type=TransactionType.DEPOSIT,
         status=TransactionStatus.SUCCESS,
-        description=f"شارژ حساب / تایید سفارش {order.id}",
+        description=desc[:256],
         receipt_file_id=order.receipt_file_id,
         verified_by_admin_id=admin_id,
     )
@@ -215,6 +264,25 @@ async def atomic_confirm_order(
 
     await session.commit()
     return True, new_balance
+
+
+async def atomic_transition_order_status(
+    session: AsyncSession,
+    order_id: str,
+    from_statuses: list[OrderStatus],
+    to_status: OrderStatus,
+    commit: bool = True,
+) -> bool:
+    """Atomically transitions an order status only if currently in from_statuses."""
+    upd = await session.execute(
+        update(Order)
+        .where(Order.id == order_id, Order.status.in_(from_statuses))
+        .values(status=to_status)
+    )
+    ok = upd.rowcount == 1
+    if commit:
+        await session.commit()
+    return ok
 
 
 async def set_order_status(
@@ -334,23 +402,29 @@ async def validate_and_use_discount(
     session: AsyncSession, code: str
 ) -> Optional[Discount]:
     """
-    Returns the discount if valid, increments used_count, returns None if invalid.
+    Legacy helper kept safe with atomic CAS update.
+    Prefer bot.services.discounts for full validation & reservation lifecycle.
     """
-    result = await session.execute(
-        select(Discount).where(
-            Discount.code == code,
+    from bot.services.discounts import normalize_promo_code
+
+    norm_code = normalize_promo_code(code)
+    now = datetime.utcnow()
+    upd = await session.execute(
+        update(Discount)
+        .where(
+            Discount.code == norm_code,
             Discount.is_active.is_(True),
-            Discount.used_count < Discount.max_usage,
+            ((Discount.starts_at.is_(None)) | (Discount.starts_at <= now)),
+            ((Discount.expire_at.is_(None)) | (Discount.expire_at > now)),
+            ((Discount.max_usage == 0) | (Discount.used_count < Discount.max_usage)),
         )
+        .values(used_count=Discount.used_count + 1)
     )
-    discount = result.scalar_one_or_none()
-    if discount is None:
+    if upd.rowcount != 1:
+        await session.rollback()
         return None
-    if discount.expire_at and discount.expire_at < datetime.utcnow():
-        return None
-    discount.used_count += 1
     await session.commit()
-    return discount
+    return await session.get(Discount, norm_code)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -370,6 +444,43 @@ async def set_setting(session: AsyncSession, key: str, value: str) -> None:
         setting.value = value
     else:
         session.add(BotSetting(key=key, value=value))
+    await session.commit()
+
+
+async def try_claim_setting_key(
+    session: AsyncSession,
+    key: str,
+    value: str = "claimed",
+    description: str = "atomic_claim",
+) -> bool:
+    """
+    Atomically inserts a unique key in bot_settings if not already present.
+    Returns True if this caller claimed it first, False if already claimed.
+    """
+    dialect = session.bind.dialect.name if session.bind is not None else "sqlite"
+    if dialect == "sqlite":
+        res = await session.execute(
+            text(
+                "INSERT OR IGNORE INTO bot_settings (key, value, description) "
+                "VALUES (:k, :v, :d)"
+            ),
+            {"k": key, "v": value, "d": description},
+        )
+        await session.commit()
+        return res.rowcount == 1
+    existing = await session.get(BotSetting, key)
+    if existing:
+        return False
+    session.add(BotSetting(key=key, value=value, description=description))
+    await session.commit()
+    return True
+
+
+async def release_claim_setting_key(session: AsyncSession, key: str) -> None:
+    """Deletes a claim key so an admin can safely retry after a transient panel error."""
+    from sqlalchemy import delete
+
+    await session.execute(delete(BotSetting).where(BotSetting.key == key))
     await session.commit()
 
 
@@ -459,17 +570,34 @@ async def deduct_wallet_balance(
     user_id: int,
     amount_toman: int,
     description: str = "خرید سرویس از کیف پول",
+    commit: bool = True,
 ) -> Optional[int]:
     """
     Deducts balance from user's wallet atomically if sufficient.
     Logs a PURCHASE transaction.
     Returns new balance if successful, None if insufficient balance.
     """
-    user = await session.get(User, user_id)
-    if not user or user.balance_toman < amount_toman:
+    if amount_toman < 0:
+        return None
+    if amount_toman == 0:
+        bal = await session.scalar(select(User.balance_toman).where(User.telegram_id == user_id))
+        return int(bal) if bal is not None else None
+
+    upd = await session.execute(
+        update(User)
+        .where(User.telegram_id == user_id, User.balance_toman >= amount_toman)
+        .values(balance_toman=User.balance_toman - amount_toman)
+    )
+    if upd.rowcount != 1:
+        if commit:
+            await session.rollback()
         return None
 
-    user.balance_toman -= amount_toman
+    new_balance = int(
+        await session.scalar(
+            select(User.balance_toman).where(User.telegram_id == user_id)
+        ) or 0
+    )
 
     txn_id = _gen_transaction_id()
     while await session.get(Transaction, txn_id):
@@ -479,14 +607,66 @@ async def deduct_wallet_balance(
         id=txn_id,
         user_id=user_id,
         amount_toman=-amount_toman,
-        balance_after=user.balance_toman,
+        balance_after=new_balance,
         transaction_type=TransactionType.PURCHASE,
         status=TransactionStatus.SUCCESS,
-        description=description,
+        description=description[:256],
     )
     session.add(txn)
-    await session.commit()
-    return user.balance_toman
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
+    return new_balance
+
+
+async def refund_wallet_balance(
+    session: AsyncSession,
+    user_id: int,
+    amount_toman: int,
+    description: str = "بازگشت وجه به کیف پول",
+    commit: bool = True,
+) -> Optional[int]:
+    """Atomically refunds amount_toman to user's wallet and records a REFUND transaction."""
+    if amount_toman <= 0:
+        bal = await session.scalar(select(User.balance_toman).where(User.telegram_id == user_id))
+        return int(bal) if bal is not None else None
+
+    upd = await session.execute(
+        update(User)
+        .where(User.telegram_id == user_id)
+        .values(balance_toman=User.balance_toman + amount_toman)
+    )
+    if upd.rowcount != 1:
+        if commit:
+            await session.rollback()
+        return None
+
+    new_balance = int(
+        await session.scalar(
+            select(User.balance_toman).where(User.telegram_id == user_id)
+        ) or 0
+    )
+
+    txn_id = _gen_transaction_id()
+    while await session.get(Transaction, txn_id):
+        txn_id = _gen_transaction_id()
+
+    txn = Transaction(
+        id=txn_id,
+        user_id=user_id,
+        amount_toman=amount_toman,
+        balance_after=new_balance,
+        transaction_type=TransactionType.REFUND,
+        status=TransactionStatus.SUCCESS,
+        description=description[:256],
+    )
+    session.add(txn)
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
+    return new_balance
 
 
 async def get_user_transactions(

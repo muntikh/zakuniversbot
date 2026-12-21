@@ -21,6 +21,7 @@ class RenewStates(StatesGroup):
     choosing_duration = State()   # انتخاب دوره تمدید
     choosing_plan = State()       # انتخاب پلن تمدید
     choosing_payment = State()    # انتخاب روش پرداخت
+    entering_discount = State()   # ورود کد تخفیف تمدید
     awaiting_receipt = State()    # ارسال فیش تمدید
 
 
@@ -29,6 +30,7 @@ class ExtraDataStates(StatesGroup):
     choosing_amount = State()     # انتخاب گیگابایت
     entering_custom_gb = State()  # ورود حجم دلخواه
     choosing_payment = State()    # انتخاب روش پرداخت
+    entering_discount = State()   # ورود کد تخفیف حجم اضافه
     awaiting_receipt = State()    # ارسال فیش حجم اضافه
 
 
@@ -64,3 +66,13 @@ class AdminCardStates(StatesGroup):
     waiting_card_number = State()
     waiting_bank_name = State()
     waiting_card_holder = State()
+
+
+class AdminDiscountStates(StatesGroup):
+    entering_code = State()      # نام کد تخفیف
+    choosing_type = State()      # درصدی یا ثابت
+    entering_value = State()     # مقدار درصد یا مبلغ ثابت
+    builder = State()            # پنل تنظیمات تعاملی و تایید نهایی
+    editing_field = State()      # ویرایش فیلد (ساخت یا ویرایش کد موجود)
+    searching_code = State()     # جستجوی سریع کد
+    batch_config = State()       # ساخت دسته‌ای کدها

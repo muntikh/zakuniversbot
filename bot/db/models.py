@@ -49,6 +49,7 @@ class OrderStatus(str, enum.Enum):
 class PaymentMethod(str, enum.Enum):
     CARD = "CARD"       # کارت به کارت
     WALLET = "WALLET"   # کیف پول داخلی
+    FREE = "FREE"       # رایگان (تخفیف ۱۰۰٪)
 
 
 class SubscriptionStatus(str, enum.Enum):
@@ -108,7 +109,10 @@ class Order(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.telegram_id"))
     plan_id: Mapped[int] = mapped_column(Integer, ForeignKey("plans.id"))
     amount_toman: Mapped[int] = mapped_column(Integer)
-    discount_applied: Mapped[int] = mapped_column(Integer, default=0)  # percent
+    original_amount_toman: Mapped[int] = mapped_column(Integer, default=0)
+    discount_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
+    discount_amount_toman: Mapped[int] = mapped_column(Integer, default=0)
+    discount_applied: Mapped[int] = mapped_column(Integer, default=0)  # effective percent
     status: Mapped[str] = mapped_column(
         Enum(OrderStatus, name="order_status"), default=OrderStatus.PENDING
     )
@@ -149,12 +153,43 @@ class Discount(Base):
     __tablename__ = "discounts"
 
     code: Mapped[str] = mapped_column(String(32), primary_key=True)
-    percent: Mapped[int] = mapped_column(Integer)
-    max_usage: Mapped[int] = mapped_column(Integer, default=1)
-    used_count: Mapped[int] = mapped_column(Integer, default=0)
+    discount_type: Mapped[str] = mapped_column(String(10), default="PERCENT")  # PERCENT | FIXED
+    percent: Mapped[int] = mapped_column(Integer, default=0)
+    fixed_amount_toman: Mapped[int] = mapped_column(Integer, default=0)
+    max_discount_toman: Mapped[int] = mapped_column(Integer, default=0)      # 0 = unlimited
+    min_order_toman: Mapped[int] = mapped_column(Integer, default=0)         # 0 = no min
+    max_usage: Mapped[int] = mapped_column(Integer, default=0)               # 0 = unlimited
+    used_count: Mapped[int] = mapped_column(Integer, default=0)              # RESERVED + USED
+    per_user_limit: Mapped[int] = mapped_column(Integer, default=1)          # 0 = unlimited
+    applies_to: Mapped[str] = mapped_column(String(16), default="ALL")       # ALL | BUY | RENEW | EXTRA
+    target_os: Mapped[str] = mapped_column(String(16), default="ALL")        # ALL | android | ios
+    first_purchase_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    target_user_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    description: Mapped[str] = mapped_column(String(256), default="")
     created_by: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    starts_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     expire_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, server_default=func.now())
+    updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, server_default=func.now(), onupdate=func.now())
+
+
+class DiscountUsage(Base):
+    __tablename__ = "discount_usages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    discount_code: Mapped[str] = mapped_column(String(32), ForeignKey("discounts.code"), index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.telegram_id"), index=True)
+    order_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
+    order_type: Mapped[str] = mapped_column(String(16), default="BUY")       # BUY | RENEW | EXTRA
+    original_amount_toman: Mapped[int] = mapped_column(Integer, default=0)
+    discount_amount_toman: Mapped[int] = mapped_column(Integer, default=0)
+    final_amount_toman: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="RESERVED", index=True)  # RESERVED | USED | RELEASED
+    receipt_submitted: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    released_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
 class TransactionType(str, enum.Enum):

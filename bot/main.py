@@ -16,6 +16,7 @@ from loguru import logger
 from bot.config import settings
 from bot.db.crud import get_setting
 from bot.db.database import AsyncSessionLocal, init_db
+from bot.handlers.admin import discounts as admin_discounts
 from bot.handlers.admin import panel as admin_panel
 from bot.handlers.user import (
     account,
@@ -54,8 +55,27 @@ MENU_COMMANDS_AND_BUTTONS = {
 FREE_TEXT_INPUT_STATES = {
     "AdminBroadcastStates:waiting_message",
     "AdminBroadcastStates:entering_buttons",
+    "AdminDiscountStates:entering_code",
+    "AdminDiscountStates:entering_value",
+    "AdminDiscountStates:editing_field",
+    "AdminDiscountStates:searching_code",
+    "AdminDiscountStates:batch_config",
+    "BuyStates:entering_discount",
+    "RenewStates:entering_discount",
+    "ExtraDataStates:entering_discount",
     "SupportStates:writing_message",
     "SupportStates:waiting_custom_subject",
+}
+
+STRICT_FREE_TEXT_STATES = {
+    "AdminBroadcastStates:waiting_message",
+    "AdminBroadcastStates:entering_buttons",
+}
+
+EXACT_REPLY_MENU_BUTTONS = {
+    "🚀 خرید سرویس جدید", "📱 سرویس های من", "📱 سرویس‌های من", "♻️ تمدید سرویس",
+    "💡 آموزش استفاده", "💰 اعتبار من", "👨‍💻 تماس با پشتیبانی", "👥 معرفی به دوستان",
+    "♾️ حجم اضافه", "🔍 پیگیری سفارش", "👑 پنل مدیریت",
 }
 
 
@@ -79,9 +99,16 @@ class NavigationFSMResetMiddleware(BaseMiddleware):
                     cmd = text.split()[0].lower() if text.startswith("/") else ""
 
                     if current_state in FREE_TEXT_INPUT_STATES:
-                        # Inside broadcast text or button input, NEVER clear state on matching keywords!
-                        # Only clear if user explicitly cancels
-                        if text in {"/cancel", "/start", "/menu", "انصراف", "❌ انصراف", "❌ انصراف و بازگشت", "لغو"}:
+                        # Inside broadcast, promo code, or support text input, NEVER clear state on matching keywords!
+                        # Only clear on explicit cancel commands (or exact reply-menu button taps for non-broadcast states).
+                        is_explicit_cancel = text in {
+                            "/cancel", "/start", "/menu", "انصراف", "❌ انصراف", "❌ انصراف و بازگشت", "لغو"
+                        }
+                        is_menu_escape = (
+                            current_state not in STRICT_FREE_TEXT_STATES
+                            and text in EXACT_REPLY_MENU_BUTTONS
+                        )
+                        if is_explicit_cancel or is_menu_escape:
                             logger.debug(f"User explicitly cancelled free-text state: {current_state}")
                             await state.clear()
                     else:
@@ -105,7 +132,12 @@ class NavigationFSMResetMiddleware(BaseMiddleware):
                             await state.clear()
             elif isinstance(event, types.CallbackQuery) and event.data:
                 cdata = event.data
-                if (
+                is_subflow_cancel = cdata in {
+                    "discount:cancel",
+                    "renew:discount:cancel",
+                    "extra:discount:cancel",
+                } or cdata.startswith("disc_adm:")
+                if not is_subflow_cancel and (
                     cdata in {"menu:main", "buy:cancel", "extra_cancel", "renew_cancel"}
                     or cdata.endswith(":cancel")
                     or "cancel" in cdata
@@ -240,6 +272,7 @@ async def main() -> None:
 
     # Register all routers
     dp.include_router(admin_panel.router)
+    dp.include_router(admin_discounts.router)
     dp.include_router(start.router)
     dp.include_router(account.router)
     dp.include_router(buy.router)
